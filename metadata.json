@@ -1,0 +1,6 @@
+{
+  "name": "TEMPO SPORT",
+  "description": "Спортивный магазин и беговой клуб TEMPO SPORT с AI-поддержкой клиентов и приёмом оплаты через Stripe, Payme, Click и Multicard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
