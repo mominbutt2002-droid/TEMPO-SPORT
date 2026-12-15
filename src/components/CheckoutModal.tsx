@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   X,
   Lock,
@@ -8,6 +8,7 @@ import {
   ShieldCheck,
   ArrowLeft,
   Loader2,
+  Clock,
 } from 'lucide-react';
 import {
   calculateCartTotals,
@@ -78,6 +79,16 @@ const TIER_SHORT: Record<SubscriptionTier, string> = {
   vip: 'VIP',
 };
 
+// The server expires pending sessions after 15 minutes; warn the customer ahead of time.
+const SESSION_WARNING_THRESHOLD_MS = 2 * 60 * 1000;
+
+function formatSessionCountdown(remainingMs: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${seconds.toString().padStart(2, '0')}`;
+}
+
 export function CheckoutModal({
   open,
   items,
@@ -107,6 +118,14 @@ export function CheckoutModal({
   const [failureTrace, setFailureTrace] = useState<PaymentProtocolStep[]>([]);
   const [formError, setFormError] = useState<string>('');
   const [loading, setLoading] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!open || step !== 'gateway' || !session) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open, step, session]);
 
   if (!open) return null;
 
@@ -122,6 +141,13 @@ export function CheckoutModal({
         hasPhysicalItems: false,
       }
     : calculateCartTotals(items);
+
+  const sessionExpiresAtMs = session ? Date.parse(session.expiresAt) : Number.NaN;
+  const hasSessionExpiry = Number.isFinite(sessionExpiresAtMs);
+  const sessionRemainingMs = hasSessionExpiry ? Math.max(0, sessionExpiresAtMs - nowMs) : 0;
+  const isSessionExpired = hasSessionExpiry && sessionRemainingMs <= 0;
+  const isSessionExpiringSoon =
+    hasSessionExpiry && !isSessionExpired && sessionRemainingMs <= SESSION_WARNING_THRESHOLD_MS;
 
   const resetAndClose = () => {
     setStep('details');
@@ -515,6 +541,37 @@ export function CheckoutModal({
                   </div>
                 )}
               </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-1 border-t border-black/[0.08] dark:border-white/10">
+                <span
+                  className={`inline-flex items-center gap-1.5 font-semibold tabular-nums ${
+                    isSessionExpired
+                      ? 'text-red-700 dark:text-red-300'
+                      : isSessionExpiringSoon
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : 'text-[#111214] dark:text-[#F1F5F9]'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>
+                    {isSessionExpired
+                      ? 'Резерв сессии истёк'
+                      : hasSessionExpiry
+                        ? `Резерв сессии: ещё ${formatSessionCountdown(sessionRemainingMs)}`
+                        : 'Резерв сессии: 15 минут'}
+                  </span>
+                </span>
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className="text-[11px] text-[#5A5E66] dark:text-[#94A3B8]"
+                >
+                  {isSessionExpired
+                    ? 'Создайте новую сессию, чтобы продолжить'
+                    : isSessionExpiringSoon
+                      ? 'Подтвердите оплату, иначе сессия будет удалена'
+                      : 'Суммы пересчитаны на сервере'}
+                </span>
+              </div>
             </div>
 
             {/* Provider-specific Payment Form */}
@@ -623,9 +680,18 @@ export function CheckoutModal({
 
             {/* Action Buttons: Success vs Decline vs Cancel */}
             <div className="pt-4 border-t border-black/[0.08] dark:border-white/10 space-y-3">
+              {isSessionExpired && (
+                <div className="p-3.5 rounded-md bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-950 dark:text-amber-100 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-700 dark:text-amber-300" />
+                  <span>
+                    Время резервации истекло: платёж по этой сессии не будет принят, заказ не
+                    создан. Вернитесь к оформлению, чтобы получить новую сессию.
+                  </span>
+                </div>
+              )}
               <button
                 type="button"
-                disabled={loading}
+                disabled={loading || isSessionExpired}
                 onClick={() => handleExecutePayment('success')}
                 className="w-full py-3.5 px-6 rounded-md text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
               >
