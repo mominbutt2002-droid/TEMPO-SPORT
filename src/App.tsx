@@ -19,8 +19,6 @@ import { ProductModal } from './components/ProductModal';
 import { CartDrawer } from './components/CartDrawer';
 import { CheckoutModal } from './components/CheckoutModal';
 import { SubscriptionsSection } from './components/SubscriptionsSection';
-import { PaymentArchitectureSection } from './components/PaymentArchitectureSection';
-import { OrdersSection } from './components/OrdersSection';
 import { SupportAgentWidget } from './components/SupportAgentWidget';
 import { AdminDashboard } from './components/AdminDashboard';
 import { useTheme } from './hooks/useTheme';
@@ -58,7 +56,6 @@ export default function App() {
   const [supportOpen, setSupportOpen] = useState(false);
   const [orders, setOrders] = useState<ConfirmedOrder[]>([]);
   const [catalogStock, setCatalogStock] = useState<Record<string, boolean>>({});
-  const [ordersLoading, setOrdersLoading] = useState(true);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -94,8 +91,6 @@ export default function App() {
       }
     } catch (err) {
       console.error('Failed to fetch orders:', err);
-    } finally {
-      setOrdersLoading(false);
     }
   }, []);
 
@@ -545,13 +540,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* 3. Payment Integration Architecture Section */}
-        <PaymentArchitectureSection />
-
-        {/* 4. Confirmed Paid Orders Section */}
-        <OrdersSection orders={orders} loading={ordersLoading} />
-
-        {/* 5. Club & Studio Craftsmanship Band */}
+        {/* 3. Club & Studio Craftsmanship Band */}
         <section
           id="club"
           className="py-16 sm:py-20 border-t border-black/[0.08] dark:border-white/10 bg-white dark:bg-[#131C31]"
@@ -644,12 +633,6 @@ export default function App() {
             </a>
             <a href="#catalog" className="hover:text-[#111214] dark:hover:text-[#F1F5F9] transition-colors">
               Каталог
-            </a>
-            <a href="#payments" className="hover:text-[#111214] dark:hover:text-[#F1F5F9] transition-colors">
-              Оплата
-            </a>
-            <a href="#orders" className="hover:text-[#111214] dark:hover:text-[#F1F5F9] transition-colors">
-              Заказы
             </a>
             <a href="#club" className="hover:text-[#111214] dark:hover:text-[#F1F5F9] transition-colors">
               Клуб

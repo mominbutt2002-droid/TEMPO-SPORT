@@ -45,18 +45,6 @@ export function Header({
           >
             Каталог
           </a>
-          <a
-            href="#payments"
-            className="hover:text-[#111214] dark:hover:text-[#F1F5F9] underline-offset-4 hover:underline transition-colors duration-150 whitespace-nowrap shrink-0"
-          >
-            Оплата
-          </a>
-          <a
-            href="#orders"
-            className="hover:text-[#111214] dark:hover:text-[#F1F5F9] underline-offset-4 hover:underline transition-colors duration-150 whitespace-nowrap shrink-0"
-          >
-            Заказы
-          </a>
           <button
             type="button"
             onClick={onOpenAdmin}
