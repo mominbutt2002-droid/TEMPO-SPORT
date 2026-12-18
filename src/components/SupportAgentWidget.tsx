@@ -25,7 +25,7 @@ export function SupportAgentWidget({
   const [messages, setMessages] = useState<SupportMessage[]>([
     {
       role: 'model',
-      text: 'Здравствуйте! Я AI-консультант TEMPO SPORT. Подскажу по размерам экипировки, клубным абонементам, доставке и оплате через Stripe, Payme, Click или Multicard.',
+      text: 'Здравствуйте! Я AI-консультант TEMPO SPORT. Подскажу по размерам экипировки, клубным абонементам, доставке и оплате картами через Stripe.',
     },
   ]);
   const [input, setInput] = useState('');
@@ -51,14 +51,77 @@ export function SupportAgentWidget({
           messages: historyToSend,
           cartSummary,
           recentOrderNumbers,
+          stream: true,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'Не удалось получить ответ от AI-поддержки.');
+
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('text/event-stream') || !res.body) {
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setError(data.error || 'Не удалось получить ответ от AI-поддержки.');
+          return;
+        }
+        if (typeof data.reply === 'string' && data.reply.trim()) {
+          setMessages((prev) => [...prev, { role: 'model', text: data.reply }]);
+        }
         return;
       }
-      setMessages((prev) => [...prev, { role: 'model', text: data.reply }]);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      let streamMessageStarted = false;
+
+      const appendDelta = (delta: string) => {
+        if (!delta) return;
+        if (!streamMessageStarted) {
+          streamMessageStarted = true;
+          setLoading(false);
+          setMessages((prev) => [...prev, { role: 'model', text: delta }]);
+        } else {
+          setMessages((prev) => {
+            if (prev.length === 0) return [{ role: 'model', text: delta }];
+            const updated = [...prev];
+            const lastIdx = updated.length - 1;
+            updated[lastIdx] = {
+              ...updated[lastIdx],
+              text: updated[lastIdx].text + delta,
+            };
+            return updated;
+          });
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) continue;
+          const payloadStr = line.slice(5).trim();
+          if (!payloadStr) continue;
+          try {
+            const payload = JSON.parse(payloadStr) as {
+              delta?: string;
+              error?: string;
+              done?: boolean;
+            };
+            if (payload.error) {
+              setError(payload.error);
+            } else if (typeof payload.delta === 'string') {
+              appendDelta(payload.delta);
+            }
+          } catch {
+            // ignore malformed SSE chunk
+          }
+        }
+      }
     } catch {
       setError('Ошибка сети при обращении к серверу поддержки.');
     } finally {

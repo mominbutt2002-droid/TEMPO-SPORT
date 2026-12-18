@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -61,13 +62,26 @@ export function SubscriptionsSection({
   onResetDemo,
 }: SubscriptionsSectionProps) {
   const currentTier: SubscriptionTier = subscription?.currentTier ?? 'free';
+  const [selectedTier, setSelectedTier] = useState<SubscriptionTier>(currentTier);
+
+  useEffect(() => {
+    setSelectedTier(currentTier);
+  }, [currentTier]);
+
   const currentRank = SUBSCRIPTION_TIER_ORDER[currentTier];
   const currentPlan = getSubscriptionPlan(currentTier);
+  const selectedPlan = getSubscriptionPlan(selectedTier);
   const nextPlan: SubscriptionPlan | null =
     currentTier === 'free'
       ? getSubscriptionPlan('pro')
       : currentTier === 'pro'
         ? getSubscriptionPlan('vip')
+        : null;
+  const ctaPlan: SubscriptionPlan | null =
+    selectedTier !== currentTier && selectedPlan.id !== 'free'
+      ? selectedPlan
+      : selectedTier === currentTier
+        ? nextPlan
         : null;
 
   return (
@@ -114,12 +128,12 @@ export function SubscriptionsSection({
           <div className="p-6 border-b border-black/[0.08] dark:border-white/10">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-5">
               <div className="text-xs font-semibold text-[#111214] dark:text-[#F1F5F9]">
-                Демонстрация перехода статуса после оплаты
+                Демонстрация перехода статуса после оплаты · выберите шаг
               </div>
               <div className="text-xs text-[#5A5E66] dark:text-[#94A3B8] tabular-nums">
                 {loading
                   ? 'Загрузка статуса...'
-                  : `Текущий уровень: ${currentPlan.shortName} · Пропуск ${subscription?.activePassCode ?? 'TMP-FREE'}`}
+                  : `Активен: ${currentPlan.shortName} · Выбран: ${selectedPlan.shortName} · Пропуск ${subscription?.activePassCode ?? 'TMP-FREE'}`}
               </div>
             </div>
 
@@ -127,17 +141,23 @@ export function SubscriptionsSection({
               {SUBSCRIPTION_PLANS.map((plan, idx) => {
                 const rank = SUBSCRIPTION_TIER_ORDER[plan.id];
                 const isActive = currentTier === plan.id;
+                const isSelected = selectedTier === plan.id;
                 const isCompleted = currentRank > rank;
 
                 return (
-                  <div
+                  <button
                     key={plan.id}
-                    className={`p-4 rounded-lg border transition-colors ${
-                      isActive
-                        ? 'border-[#1D4ED8] dark:border-[#3B82F6] bg-white dark:bg-[#131C31]'
-                        : isCompleted
-                          ? 'border-emerald-300/80 dark:border-emerald-800/60 bg-white/70 dark:bg-[#131C31]/65'
-                          : 'border-black/[0.08] dark:border-white/10 bg-white/40 dark:bg-[#131C31]/35'
+                    type="button"
+                    aria-pressed={isSelected}
+                    onClick={() => setSelectedTier(plan.id)}
+                    className={`w-full text-left p-4 rounded-lg border transition-all cursor-pointer ${
+                      isSelected
+                        ? 'border-[#1D4ED8] dark:border-[#3B82F6] bg-white dark:bg-[#131C31] ring-2 ring-[#1D4ED8]/15 dark:ring-[#3B82F6]/25 shadow-xs'
+                        : isActive
+                          ? 'border-[#1D4ED8]/50 dark:border-[#3B82F6]/50 bg-white/85 dark:bg-[#131C31]/85 hover:border-[#1D4ED8] dark:hover:border-[#3B82F6]'
+                          : isCompleted
+                            ? 'border-emerald-300/80 dark:border-emerald-800/60 bg-white/70 dark:bg-[#131C31]/65 hover:border-[#1D4ED8]/60 dark:hover:border-[#3B82F6]/60'
+                            : 'border-black/[0.08] dark:border-white/10 bg-white/40 dark:bg-[#131C31]/35 hover:bg-white/80 dark:hover:bg-[#131C31]/75 hover:border-black/20 dark:hover:border-white/25'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 text-xs">
@@ -146,52 +166,71 @@ export function SubscriptionsSection({
                       </span>
                       <span
                         className={`inline-flex items-center gap-1 font-semibold ${
-                          isActive
+                          isSelected && !isActive
                             ? 'text-[#1D4ED8] dark:text-[#60A5FA]'
-                            : isCompleted
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-[#5A5E66] dark:text-[#94A3B8]'
+                            : isActive
+                              ? 'text-[#1D4ED8] dark:text-[#60A5FA]'
+                              : isCompleted
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-[#5A5E66] dark:text-[#94A3B8]'
                         }`}
                       >
-                        {isCompleted && (
+                        {isCompleted && !isSelected && (
                           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                         )}
                         <span>
                           {isActive
-                            ? 'Активен сейчас'
-                            : isCompleted
-                              ? 'Этап пройден'
-                              : 'После оплаты'}
+                            ? isSelected
+                              ? 'Активен сейчас'
+                              : 'Текущий уровень'
+                            : isSelected
+                              ? 'Выбран шаг'
+                              : isCompleted
+                                ? 'Этап пройден'
+                                : 'Выбрать шаг'}
                         </span>
                       </span>
                     </div>
 
-                    <div className="mt-2 font-[var(--font-display)] text-lg font-semibold text-[#111214] dark:text-[#F1F5F9]">
-                      {plan.shortName}
+                    <div className="mt-2 flex items-baseline justify-between gap-2">
+                      <span className="font-[var(--font-display)] text-lg font-semibold text-[#111214] dark:text-[#F1F5F9]">
+                        {plan.shortName}
+                      </span>
+                      <span className="text-xs font-semibold text-[#5A5E66] dark:text-[#94A3B8] tabular-nums">
+                        {plan.priceUzs === 0 ? '0 UZS' : formatUzs(plan.priceUzs)}
+                      </span>
                     </div>
                     <div className="mt-0.5 text-xs text-[#5A5E66] dark:text-[#94A3B8]">
                       {plan.id === 'free' && 'Одноразовый пробный вход в зал'}
                       {plan.id === 'pro' && 'Месячный пропуск · без тренера'}
                       {plan.id === 'vip' && 'Месяц в зал + личный тренер'}
                     </div>
-                  </div>
+                  </button>
                 );
               })}
             </div>
           </div>
 
-          {/* Active Digital Pass + Immediate Next-Step CTA */}
+          {/* Active Digital Pass + Selected Step Preview & CTA */}
           <div className="p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-5 flex-1 text-xs">
               <div>
                 <div className="text-[#5A5E66] dark:text-[#94A3B8]">
-                  Активный пропуск
+                  {selectedTier === currentTier
+                    ? 'Активный пропуск'
+                    : `Выбранный тариф: ${selectedPlan.shortName}`}
                 </div>
                 <div className="mt-1 font-mono font-semibold text-[#111214] dark:text-[#F1F5F9] tabular-nums">
-                  {subscription?.activePassCode || 'TMP-FREE-DEMO'}
+                  {selectedTier === currentTier
+                    ? subscription?.activePassCode || 'TMP-FREE-DEMO'
+                    : selectedPlan.priceUzs === 0
+                      ? '0 UZS · Бесплатно'
+                      : `${formatUzs(selectedPlan.priceUzs)} / мес`}
                 </div>
                 <div className="mt-0.5 text-[#5A5E66] dark:text-[#94A3B8]">
-                  {subscription?.memberName || 'Гость студии TEMPO SPORT'}
+                  {selectedTier === currentTier
+                    ? subscription?.memberName || 'Гость студии TEMPO SPORT'
+                    : selectedPlan.billingPeriodLabel}
                 </div>
               </div>
 
@@ -200,12 +239,16 @@ export function SubscriptionsSection({
                   Условия доступа
                 </div>
                 <div className="mt-1 font-semibold text-[#111214] dark:text-[#F1F5F9]">
-                  {subscription?.visitsRemainingLabel || currentPlan.visitsLabel}
+                  {selectedTier === currentTier
+                    ? subscription?.visitsRemainingLabel || currentPlan.visitsLabel
+                    : selectedPlan.visitsLabel}
                 </div>
                 <div className="mt-0.5 text-[#5A5E66] dark:text-[#94A3B8] tabular-nums">
-                  {subscription?.expiresAt
-                    ? `Действует до ${new Date(subscription.expiresAt).toLocaleDateString('ru-RU')}`
-                    : 'Разовая активация без привязки карты'}
+                  {selectedTier === currentTier
+                    ? subscription?.expiresAt
+                      ? `Действует до ${new Date(subscription.expiresAt).toLocaleDateString('ru-RU')}`
+                      : 'Разовая активация без привязки карты'
+                    : selectedPlan.gymAccessLabel}
                 </div>
               </div>
 
@@ -214,15 +257,18 @@ export function SubscriptionsSection({
                   Сопровождение тренера
                 </div>
                 <div className="mt-1 font-semibold text-[#111214] dark:text-[#F1F5F9] inline-flex items-center gap-1.5">
-                  {subscription?.trainerAssigned && (
+                  {((selectedTier === currentTier && subscription?.trainerAssigned) ||
+                    selectedTier === 'vip') && (
                     <UserCheck className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" />
                   )}
                   <span>
-                    {subscription?.trainerAssigned || 'Не подключён (доступно в VIP)'}
+                    {selectedTier === currentTier
+                      ? subscription?.trainerAssigned || 'Не подключён (доступно в VIP)'
+                      : selectedPlan.trainerLabel}
                   </span>
                 </div>
                 <div className="mt-0.5 text-[#5A5E66] dark:text-[#94A3B8]">
-                  {currentTier === 'vip'
+                  {selectedTier === 'vip'
                     ? '12 персональных сессий в месяц'
                     : 'Самостоятельный режим тренировок'}
                 </div>
@@ -230,15 +276,27 @@ export function SubscriptionsSection({
             </div>
 
             <div className="shrink-0">
-              {nextPlan ? (
+              {selectedTier === 'free' && currentTier !== 'free' ? (
                 <button
                   type="button"
-                  onClick={() => onUpgradePlan(nextPlan)}
+                  disabled={resetting}
+                  onClick={onResetDemo}
+                  className="w-full lg:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 rounded-md text-xs font-semibold text-[#111214] dark:text-[#F1F5F9] bg-white dark:bg-[#131C31] border border-black/15 dark:border-white/15 hover:border-[#111214] dark:hover:border-white/35 transition-colors whitespace-nowrap cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {resetting ? 'Сброс...' : 'Вернуться на Free (сброс демо)'}
+                  </span>
+                </button>
+              ) : ctaPlan ? (
+                <button
+                  type="button"
+                  onClick={() => onUpgradePlan(ctaPlan)}
                   className="w-full lg:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 rounded-md text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <span>
-                    Оплатить и перейти на {nextPlan.shortName} (
-                    {formatUzs(nextPlan.priceUzs)})
+                    Оплатить и перейти на {ctaPlan.shortName} (
+                    {formatUzs(ctaPlan.priceUzs)})
                   </span>
                   <ArrowRight className="w-4 h-4 shrink-0" />
                 </button>
@@ -300,6 +358,7 @@ export function SubscriptionsSection({
           {SUBSCRIPTION_PLANS.map((plan) => {
             const rank = SUBSCRIPTION_TIER_ORDER[plan.id];
             const isCurrent = currentTier === plan.id;
+            const isSelected = selectedTier === plan.id;
             const isPassed = currentRank > rank;
             const isNextStep =
               (currentTier === 'free' && plan.id === 'pro') ||
@@ -308,31 +367,50 @@ export function SubscriptionsSection({
             return (
               <article
                 key={plan.id}
-                className={`rounded-xl border p-6 flex flex-col justify-between gap-6 transition-colors ${
-                  isCurrent
-                    ? 'border-[#1D4ED8] dark:border-[#3B82F6] bg-[#EFF6FF]/40 dark:bg-[#1E3A8A]/20'
-                    : 'border-black/[0.08] dark:border-white/10 bg-[#F7F7F5] dark:bg-[#0B1120]'
+                className={`rounded-xl border p-6 flex flex-col justify-between gap-6 transition-all ${
+                  isSelected
+                    ? 'border-[#1D4ED8] dark:border-[#3B82F6] bg-[#EFF6FF]/45 dark:bg-[#1E3A8A]/25 ring-2 ring-[#1D4ED8]/15 dark:ring-[#3B82F6]/25 shadow-xs'
+                    : isCurrent
+                      ? 'border-[#1D4ED8]/45 dark:border-[#3B82F6]/45 bg-[#EFF6FF]/20 dark:bg-[#1E3A8A]/10 hover:border-[#1D4ED8] dark:hover:border-[#3B82F6]'
+                      : 'border-black/[0.08] dark:border-white/10 bg-[#F7F7F5] dark:bg-[#0B1120] hover:border-black/25 dark:hover:border-white/25'
                 }`}
               >
-                <div>
+                <button
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => setSelectedTier(plan.id)}
+                  className="text-left w-full flex-1 flex flex-col cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#1D4ED8] dark:focus-visible:outline-[#60A5FA] rounded-lg"
+                >
                   {/* Unboxed kicker + status text (Zero-Pill Discipline) */}
-                  <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 text-xs w-full">
                     <span className="font-semibold text-[#5A5E66] dark:text-[#94A3B8]">
                       {plan.kicker}
                     </span>
-                    {isCurrent ? (
+                    {isSelected && isCurrent ? (
                       <span className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
+                        Активен и выбран
+                      </span>
+                    ) : isSelected ? (
+                      <span className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
+                        Выбран режим
+                      </span>
+                    ) : isCurrent ? (
+                      <span className="font-semibold text-emerald-700 dark:text-emerald-400">
                         Текущий тариф
                       </span>
                     ) : isPassed ? (
                       <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                        Пройден
+                        Пройден · выбрать
                       </span>
                     ) : isNextStep ? (
                       <span className="font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
                         Следующий шаг
                       </span>
-                    ) : null}
+                    ) : (
+                      <span className="font-medium text-[#5A5E66] dark:text-[#94A3B8]">
+                        Выбрать
+                      </span>
+                    )}
                   </div>
 
                   <h3 className="mt-3 font-[var(--font-display)] text-2xl font-semibold text-[#111214] dark:text-[#F1F5F9]">
@@ -343,7 +421,7 @@ export function SubscriptionsSection({
                   </p>
 
                   {/* Price block */}
-                  <div className="mt-5 pt-5 border-t border-black/[0.08] dark:border-white/10 tabular-nums">
+                  <div className="mt-5 pt-5 border-t border-black/[0.08] dark:border-white/10 tabular-nums w-full">
                     <div className="flex items-baseline gap-2">
                       <span className="font-[var(--font-display)] text-3xl font-semibold text-[#111214] dark:text-[#F1F5F9]">
                         {plan.priceUzs === 0 ? '0 UZS' : formatUzs(plan.priceUzs)}
@@ -374,52 +452,68 @@ export function SubscriptionsSection({
                       </li>
                     ))}
                   </ul>
-                </div>
+                </button>
 
                 {/* Action Button */}
                 <div className="pt-4 border-t border-black/[0.06] dark:border-white/10">
                   {plan.id === 'free' ? (
-                    <button
-                      type="button"
-                      disabled={isCurrent || resetting}
-                      onClick={onResetDemo}
-                      className={`w-full py-3 px-4 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                        isCurrent
-                          ? 'bg-white dark:bg-[#131C31] text-[#5A5E66] dark:text-[#94A3B8] border border-black/15 dark:border-white/15 cursor-default'
-                          : 'bg-white dark:bg-[#131C31] text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 hover:border-[#111214] dark:hover:border-white/35 cursor-pointer'
-                      }`}
-                    >
-                      {isCurrent
-                        ? 'Пробный вход активен'
-                        : 'Вернуться на Free (сброс демо)'}
-                    </button>
+                    isCurrent ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedTier('free')}
+                        className={`w-full py-3 px-4 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                          isSelected
+                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800/60'
+                            : 'bg-white dark:bg-[#131C31] text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 hover:border-[#1D4ED8] dark:hover:border-[#60A5FA]'
+                        }`}
+                      >
+                        {isSelected ? 'Пробный вход активен' : 'Выбрать режим Free'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={resetting}
+                        onClick={() => {
+                          setSelectedTier('free');
+                          onResetDemo();
+                        }}
+                        className="w-full py-3 px-4 rounded-md text-xs font-semibold transition-colors whitespace-nowrap bg-white dark:bg-[#131C31] text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 hover:border-[#111214] dark:hover:border-white/35 cursor-pointer disabled:opacity-50"
+                      >
+                        {resetting ? 'Сброс...' : 'Переключиться на Free'}
+                      </button>
+                    )
                   ) : isCurrent ? (
                     <button
                       type="button"
-                      disabled
-                      className="w-full py-3 px-4 rounded-md text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800/60 whitespace-nowrap cursor-default"
+                      onClick={() => setSelectedTier(plan.id)}
+                      className={`w-full py-3 px-4 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                        isSelected
+                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-800/60'
+                          : 'bg-white dark:bg-[#131C31] text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60 hover:border-[#1D4ED8] dark:hover:border-[#60A5FA]'
+                      }`}
                     >
-                      Тариф {plan.shortName} активен
-                    </button>
-                  ) : isPassed ? (
-                    <button
-                      type="button"
-                      disabled
-                      className="w-full py-3 px-4 rounded-md text-xs font-semibold bg-white dark:bg-[#131C31] text-[#5A5E66] dark:text-[#94A3B8] border border-black/10 dark:border-white/10 whitespace-nowrap cursor-default"
-                    >
-                      Включено в текущий VIP
+                      {isSelected
+                        ? `Тариф ${plan.shortName} активен`
+                        : `Выбрать активный ${plan.shortName}`}
                     </button>
                   ) : (
                     <button
                       type="button"
-                      onClick={() => onUpgradePlan(plan)}
+                      onClick={() => {
+                        setSelectedTier(plan.id);
+                        onUpgradePlan(plan);
+                      }}
                       className={`w-full py-3 px-4 rounded-md text-xs font-semibold transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer ${
-                        isNextStep
+                        isSelected || isNextStep
                           ? 'text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB]'
                           : 'text-white bg-[#111214] hover:bg-[#1D4ED8] dark:bg-[#1A2540] dark:hover:bg-[#3B82F6] dark:border dark:border-white/15'
                       }`}
                     >
-                      <span>Перейти на {plan.shortName} · Оплатить</span>
+                      <span>
+                        {isPassed
+                          ? `Переключиться на ${plan.shortName} · Оплатить`
+                          : `Перейти на ${plan.shortName} · Оплатить`}
+                      </span>
                       <ArrowRight className="w-3.5 h-3.5 shrink-0" />
                     </button>
                   )}
@@ -436,7 +530,7 @@ export function SubscriptionsSection({
               Сравнение условий и лимитов тарифов
             </h3>
             <span className="text-xs text-[#5A5E66] dark:text-[#94A3B8]">
-              Оплата в UZS (Payme, Click, Multicard) или USD (Stripe)
+              Оплата картами Visa и Mastercard через Stripe (USD / эквивалент UZS)
             </span>
           </div>
           <div className="overflow-x-auto">
@@ -444,9 +538,33 @@ export function SubscriptionsSection({
               <thead>
                 <tr className="border-b border-black/[0.08] dark:border-white/10 bg-[#F7F7F5] dark:bg-[#0B1120] text-xs font-semibold text-[#5A5E66] dark:text-[#94A3B8]">
                   <th className="py-3 px-6">Параметр</th>
-                  <th className="py-3 px-6">Free (0 UZS)</th>
-                  <th className="py-3 px-6">Pro (950 000 UZS)</th>
-                  <th className="py-3 px-6">VIP (2 450 000 UZS)</th>
+                  <th
+                    className={`py-3 px-6 ${
+                      selectedTier === 'free'
+                        ? 'text-[#1D4ED8] dark:text-[#60A5FA]'
+                        : ''
+                    }`}
+                  >
+                    Free (0 UZS)
+                  </th>
+                  <th
+                    className={`py-3 px-6 ${
+                      selectedTier === 'pro'
+                        ? 'text-[#1D4ED8] dark:text-[#60A5FA]'
+                        : ''
+                    }`}
+                  >
+                    Pro (950 000 UZS)
+                  </th>
+                  <th
+                    className={`py-3 px-6 ${
+                      selectedTier === 'vip'
+                        ? 'text-[#1D4ED8] dark:text-[#60A5FA]'
+                        : ''
+                    }`}
+                  >
+                    VIP (2 450 000 UZS)
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-black/[0.06] dark:divide-white/[0.08] text-xs">
@@ -462,9 +580,11 @@ export function SubscriptionsSection({
                       <td
                         key={`${row.key}-${plan.id}`}
                         className={`py-3.5 px-6 tabular-nums ${
-                          currentTier === plan.id
-                            ? 'font-semibold text-[#111214] dark:text-[#F1F5F9]'
-                            : 'text-[#3F434A] dark:text-[#CBD5E1]'
+                          selectedTier === plan.id
+                            ? 'font-semibold text-[#111214] dark:text-[#F1F5F9] bg-[#EFF6FF]/40 dark:bg-[#1E3A8A]/15'
+                            : currentTier === plan.id
+                              ? 'font-semibold text-[#111214] dark:text-[#F1F5F9]'
+                              : 'text-[#3F434A] dark:text-[#CBD5E1]'
                         }`}
                       >
                         {plan[row.key]}

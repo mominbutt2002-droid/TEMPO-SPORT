@@ -37,7 +37,10 @@ interface AdminDashboardProps {
 type AdminSection = 'orders' | 'gateways' | 'catalog';
 
 interface ProviderConfigEntry {
-  mode: 'live' | 'sandbox';
+  configured?: boolean;
+  mode: 'live' | 'test' | 'unconfigured';
+  keyType?: 'test' | 'live' | 'unconfigured';
+  webhookConfigured?: boolean;
   currency: 'USD' | 'UZS';
   webhookEndpoint: string;
   protocol: string;
@@ -88,7 +91,6 @@ export function AdminDashboard({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
-  const [providerFilter, setProviderFilter] = useState<'all' | PaymentProvider>('all');
   const [expandedOrder, setExpandedOrder] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
 
@@ -308,9 +310,6 @@ export function AdminDashboard({
     if (!data) return [];
     const q = searchQuery.trim().toLowerCase();
     return data.orders.filter((order) => {
-      if (providerFilter !== 'all' && order.provider !== providerFilter) {
-        return false;
-      }
       if (!q) return true;
       return (
         order.orderNumber.toLowerCase().includes(q) ||
@@ -319,7 +318,7 @@ export function AdminDashboard({
         order.providerTransactionId.toLowerCase().includes(q)
       );
     });
-  }, [data, searchQuery, providerFilter]);
+  }, [data, searchQuery]);
 
   // Auth Gate (Loading / First-Run Setup / Login)
   if (authChecking) {
@@ -506,9 +505,11 @@ export function AdminDashboard({
             >
               <span className="inline-flex items-center gap-2.5">
                 <CreditCard className="w-4 h-4 shrink-0" />
-                <span>Шлюзы и аудит</span>
+                <span>Stripe и аудит</span>
               </span>
-              <span className="font-mono text-xs tabular-nums opacity-80">4</span>
+              <span className="font-mono text-xs tabular-nums opacity-80">
+                {data ? Object.keys(data.providers).length : 1}
+              </span>
             </button>
 
             <button
@@ -534,7 +535,7 @@ export function AdminDashboard({
         <div className="p-4 border-t border-black/[0.08] dark:border-white/10 space-y-3">
           <p className="text-xs text-[#5A5E66] dark:text-[#94A3B8] leading-relaxed">
             Заказы попадают в таблицу строго после серверного подтверждения
-            Stripe, Payme, Click или Multicard.
+            Stripe PaymentIntent или подписанного webhook.
           </p>
           <button
             type="button"
@@ -607,7 +608,7 @@ export function AdminDashboard({
                 {data?.metrics.confirmedOrdersCount ?? 0}
               </div>
               <div className="mt-1 text-xs text-emerald-700 dark:text-emerald-400 font-medium">
-                Подтверждены провайдерами
+                Подтверждены через Stripe
               </div>
             </div>
 
@@ -647,29 +648,8 @@ export function AdminDashboard({
                   />
                 </div>
 
-                <div className="inline-flex items-center gap-1 p-1 bg-[#F7F7F5] dark:bg-[#0B1120] rounded-lg self-start md:self-auto">
-                  {(
-                    [
-                      { id: 'all', label: 'Все' },
-                      { id: 'stripe', label: 'Stripe' },
-                      { id: 'payme', label: 'Payme' },
-                      { id: 'click', label: 'Click' },
-                      { id: 'multicard', label: 'Multicard' },
-                    ] as const
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => setProviderFilter(item.id)}
-                      className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap cursor-pointer ${
-                        providerFilter === item.id
-                          ? 'bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] shadow-xs'
-                          : 'text-[#5A5E66] dark:text-[#94A3B8] hover:text-[#111214] dark:hover:text-[#F1F5F9]'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
+                <div className="text-xs font-medium text-[#5A5E66] dark:text-[#94A3B8]">
+                  Платёжный шлюз: <strong className="text-[#111214] dark:text-[#F1F5F9]">Stripe (USD)</strong>
                 </div>
               </div>
 
@@ -685,9 +665,8 @@ export function AdminDashboard({
                     Нет подтверждённых заказов по выбранным условиям
                   </h3>
                   <p className="mt-2 text-xs text-[#5A5E66] dark:text-[#94A3B8] max-w-md mx-auto leading-relaxed">
-                    Оформите тестовую оплату на витрине через Stripe, Payme,
-                    Click или Multicard — сразу после верификации заказ появится
-                    в этой таблице.
+                    После завершения оплаты покупателем на странице Stripe Checkout и
+                    серверной верификации заказ автоматически появится в этой таблице.
                   </p>
                   <button
                     type="button"
@@ -758,7 +737,7 @@ export function AdminDashboard({
                                   <div className="font-semibold text-[#111214] dark:text-[#F1F5F9]">
                                     Трассировка оплаты ({order.verificationMethod})
                                   </div>
-                                  {order.protocolTrace.map((t, i) => (
+                                  {(order.protocolTrace || []).map((t, i) => (
                                     <div key={`${t.step}-${i}`} className="text-[#3F434A] dark:text-[#CBD5E1]">
                                       <span className="font-mono text-[#5A5E66] dark:text-[#94A3B8] mr-1.5">
                                         0{i + 1}.
@@ -877,12 +856,28 @@ export function AdminDashboard({
                             {key}
                           </td>
                           <td className="py-3.5 px-5">
-                            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>
-                                {info.mode === 'live' ? 'Live API' : 'Sandbox (подпись активна)'}
+                            {info.configured ? (
+                              <div className="space-y-1">
+                                <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-400">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>
+                                    {info.keyType === 'live'
+                                      ? 'Stripe Live API (Production)'
+                                      : 'Stripe Test API (sk_test)'}
+                                  </span>
+                                </span>
+                                <div className="text-[11px] text-[#5A5E66] dark:text-[#94A3B8]">
+                                  {info.webhookConfigured
+                                    ? 'Webhook подпись активна'
+                                    : 'Добавьте STRIPE_WEBHOOK_SECRET'}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="inline-flex items-center gap-1.5 font-medium text-amber-700 dark:text-amber-400">
+                                <AlertCircle className="w-3.5 h-3.5" />
+                                <span>Не настроен (добавьте STRIPE_SECRET_KEY)</span>
                               </span>
-                            </span>
+                            )}
                           </td>
                           <td className="py-3.5 px-5 font-mono text-[#111214] dark:text-[#F1F5F9]">
                             {info.currency}
@@ -940,9 +935,7 @@ export function AdminDashboard({
                             </td>
                             <td className="py-3 px-5 text-red-700 dark:text-red-400">{ev.reason}</td>
                             <td className="py-3 px-5 text-right font-mono text-[#111214] dark:text-[#F1F5F9] tabular-nums whitespace-nowrap">
-                              {ev.provider === 'stripe'
-                                ? formatUsd(ev.amountUsd)
-                                : formatUzs(ev.amountUzs)}
+                              {formatUsd(ev.amountUsd)} · {formatUzs(ev.amountUzs)}
                             </td>
                           </tr>
                         ))}

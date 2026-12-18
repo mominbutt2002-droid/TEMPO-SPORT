@@ -1,6 +1,6 @@
 export type ProductCategory = 'gear' | 'training';
 
-export type PaymentProvider = 'stripe' | 'payme' | 'click' | 'multicard';
+export type PaymentProvider = 'stripe';
 
 export interface Product {
   id: string;
@@ -136,7 +136,7 @@ export interface ConfirmedOrder {
   items: OrderLineItem[];
   paidAt: string;
   verificationMethod: string;
-  protocolTrace: PaymentProtocolStep[];
+  protocolTrace?: PaymentProtocolStep[];
   subscriptionUpgrade?: {
     fromTier: SubscriptionTier | null;
     toTier: SubscriptionTier;
@@ -147,7 +147,9 @@ export interface ConfirmedOrder {
 export interface CheckoutSessionPayload {
   sessionId: string;
   provider: PaymentProvider;
-  mode: 'live' | 'sandbox';
+  mode: 'live' | 'test' | 'unconfigured';
+  checkoutUrl: string;
+  stripeSessionId: string;
   amountUzs: number;
   amountTiyin: number;
   amountUsd: number;
@@ -155,17 +157,6 @@ export interface CheckoutSessionPayload {
   shippingUzs: number;
   shippingUsd: number;
   expiresAt: string;
-  gatewayData: {
-    stripeClientSecret?: string;
-    stripePaymentIntentId?: string;
-    paymeCheckoutUrl?: string;
-    paymeMerchantId?: string;
-    clickCheckoutUrl?: string;
-    clickServiceId?: string;
-    clickMerchantId?: string;
-    multicardInvoiceId?: string;
-    multicardStoreId?: string;
-  };
 }
 
 export interface SupportMessage {
@@ -181,6 +172,78 @@ export const STANDARD_SHIPPING_UZS = 45_000;
 export const STANDARD_SHIPPING_USD = 4;
 
 export const CATALOG: Product[] = [
+  {
+    id: 'boxing-gloves-membership',
+    sku: 'TMP-TR-07',
+    name: 'Абонемент на тренировки в перчатках',
+    category: 'training',
+    categoryLabel: 'Абонемент · Перчатки',
+    tag: '12 занятий · 30 дней',
+    priceUzs: 1_150_000,
+    priceUsd: 90,
+    shortDescription: 'Работа в перчатках на боксёрских мешках, лапах с тренером и постановка ударной техники.',
+    description:
+      'Месячный абонемент на 12 интенсивных тренировок по работе в перчатках: отработка серий на тяжёлых мешках, работа на лапах с тренером, развитие выносливости плечевого пояса и скорости. Бинты и клубные перчатки доступны в студии.',
+    variants: ['Вечерняя группа (Пн/Ср/Пт)', 'Утренняя группа (Вт/Чт/Сб)'],
+    variantLabel: 'Расписание',
+    specs: [
+      '12 тренировок по 60 минут в течение 30 дней',
+      'Работа на тяжёлых мешках и на лапах с инструктором',
+      'Боксёрские перчатки и бинты выдаются при необходимости',
+      'Заморозка абонемента до 7 дней',
+    ],
+    deliveryNote: 'Цифровой пропуск и расписание занятий приходят на email сразу после оплаты.',
+    imageUrl: '/src/assets/images/service_boxing_gloves_membership_1797598745558.jpg',
+    inStock: true,
+  },
+  {
+    id: 'club-unlimited-30',
+    sku: 'TMP-CL-05',
+    name: 'Абонемент на уроки самозащиты',
+    category: 'training',
+    categoryLabel: 'Самозащита',
+    tag: '12 занятий · 30 дней',
+    priceUzs: 950_000,
+    priceUsd: 75,
+    shortDescription: 'Практический курс самообороны в студии: постановка стойки, освобождение от захватов и работа на лапах.',
+    description:
+      'Месячный абонемент на 12 занятий по прикладной самозащите в мини-группах до 8 человек. Отработка контроля дистанции, безопасных падений, освобождения от захватов и реакции в стрессовых ситуациях под руководством инструктора.',
+    variants: ['Вечерняя группа (Вт/Чт/Сб)', 'Утренняя группа (Пн/Ср/Пт)'],
+    variantLabel: 'Расписание',
+    specs: [
+      '12 практических занятий по 75 минут за 30 дней',
+      'Мини-группы до 8 человек, уровень — с нуля и выше',
+      'Защитная экипировка и тренировочные лапы предоставляются',
+      'Заморозка абонемента до 7 дней',
+    ],
+    deliveryNote: 'Цифровой пропуск и расписание занятий приходят на email сразу после оплаты.',
+    imageUrl: '/src/assets/images/service_self_defense_lessons_1795966309422.jpg',
+    inStock: true,
+  },
+  {
+    id: 'personal-10k-pack',
+    sku: 'TMP-TR-06',
+    name: 'Пакет тренировок на физическую силу',
+    category: 'training',
+    categoryLabel: 'Тренировки',
+    tag: '8 сессий',
+    priceUzs: 1_780_000,
+    priceUsd: 140,
+    shortDescription: 'Индивидуальная силовая программа и 8 очных тренировок в зале с персональным тренером.',
+    description:
+      'Программа для системного роста базовой и функциональной физической силы. Включает стартовое тестирование, постановку техники работы со свободными весами, прогрессию нагрузок на 6 недель и 8 тренировок с тренером в студии.',
+    variants: ['Утренние слоты (07:00–10:00)', 'Вечерние слоты (18:00–21:00)'],
+    variantLabel: 'Время занятий',
+    specs: [
+      '8 персональных силовых тренировок по 60 минут',
+      'Постановка техники базовых упражнений со штангой и гирями',
+      'Индивидуальный план прогрессии рабочих весов',
+      'Срок использования пакета: 60 дней',
+    ],
+    deliveryNote: 'Тренер связывается в течение 2 часов после подтверждения оплаты.',
+    imageUrl: '/src/assets/images/service_strength_training_pack_1795966102435.jpg',
+    inStock: true,
+  },
   {
     id: 'tempo-carbon-pro',
     sku: 'TMP-SH-01',
@@ -298,6 +361,64 @@ export const CATALOG: Product[] = [
     inStock: true,
   },
   {
+    id: 'tempo-sprint-track',
+    sku: 'TMP-SH-05',
+    name: 'Кроссовки Tempo Sprint Spike X',
+    category: 'gear',
+    categoryLabel: 'Обувь',
+    tag: 'Спринт и манеж',
+    priceUzs: 1_445_400,
+    priceUsd: 113,
+    originalPriceUzs: 1_980_000,
+    originalPriceUsd: 155,
+    discountPercent: 27,
+    discountLabel: 'Новогодняя скидка −27%',
+    isFootwear: true,
+    shortDescription: 'Лёгкие скоростные кроссовки с жёсткой передней вставкой для интервальных работ и манежа.',
+    description:
+      'Созданы для ускорений, отрезков 200–1000 м и темповых тренировок на стадионе и в манеже. Передняя амортизирующая капсула и упругий каркас обеспечивают резкий отрыв от покрытия.',
+    variants: ['EU 39', 'EU 40', 'EU 41', 'EU 42', 'EU 43', 'EU 44'],
+    variantLabel: 'Размер',
+    specs: [
+      'Вес: 198 г (EU 42)',
+      'Перепад пятка-носок: 6 мм',
+      'Покрытие: беговая дорожка стадиона, манеж, ровный асфальт',
+      'Фиксация: асимметричная шнуровка и пяточный каркас',
+    ],
+    deliveryNote: 'Курьерская доставка по Ташкенту за 24 часа и примерка перед выкупом.',
+    imageUrl: '/src/assets/images/product_tempo_sprint_track_shoe_1797598519356.jpg',
+    inStock: true,
+  },
+  {
+    id: 'tempo-cloud-recovery',
+    sku: 'TMP-SH-06',
+    name: 'Кроссовки Tempo Cloud Recovery',
+    category: 'gear',
+    categoryLabel: 'Обувь',
+    tag: 'Комфорт и зал',
+    priceUzs: 1_204_500,
+    priceUsd: 95,
+    originalPriceUzs: 1_650_000,
+    originalPriceUsd: 130,
+    discountPercent: 27,
+    discountLabel: 'Новогодняя скидка −27%',
+    isFootwear: true,
+    shortDescription: 'Дышащие вязаные кроссовки с увеличенной мягкой подошвой для восстановительного бега и зала.',
+    description:
+      'Бесшовный трикотажный верх облегает стопу как носок, а многослойная амортизирующая платформа снижает ударную нагрузку после тяжёлых тренировок и на длительной ходьбе.',
+    variants: ['EU 38', 'EU 39', 'EU 40', 'EU 41', 'EU 42', 'EU 43', 'EU 44'],
+    variantLabel: 'Размер',
+    specs: [
+      'Вес: 256 г (EU 42)',
+      'Перепад пятка-носок: 9 мм',
+      'Верх: дышащий 3D-трикотаж без внутренних швов',
+      'Назначение: зал, кардио, восстановительный бег и каждый день',
+    ],
+    deliveryNote: 'Курьерская доставка по Ташкенту за 24 часа и примерка перед выкупом.',
+    imageUrl: '/src/assets/images/product_tempo_cloud_recovery_shoe_1797598518977.jpg',
+    inStock: true,
+  },
+  {
     id: 'aero-dry-kit',
     sku: 'TMP-AP-02',
     name: 'Комплект Aero Dry Mesh',
@@ -319,6 +440,54 @@ export const CATALOG: Product[] = [
     ],
     deliveryNote: 'Доставка по Ташкенту 24 часа, обмен размера в течение 14 дней.',
     imageUrl: '/src/assets/images/product_aero_apparel_kit_1795094331319.jpg',
+    inStock: true,
+  },
+  {
+    id: 'tempo-pro-compression-set',
+    sku: 'TMP-AP-03',
+    name: 'Комплект Tempo Pro Compression Logo',
+    category: 'gear',
+    categoryLabel: 'Одежда с логотипом',
+    tag: 'Для зала',
+    priceUzs: 1_190_000,
+    priceUsd: 94,
+    shortDescription: 'Компрессионная футболка и тренировочные шорты с фирменным вышитым логотипом TEMPO SPORT.',
+    description:
+      'Плотный эластичный трикотаж поддерживает мышцы при силовых и функциональных тренировках в зале, отводит влагу и сохраняет форму после многократных стирок. Контрастные логотипы TEMPO SPORT нанесены на груди и бедре.',
+    variants: ['S', 'M', 'L', 'XL', 'XXL'],
+    variantLabel: 'Размер',
+    specs: [
+      'Комплект: компрессионная футболка + шорты на кулиске',
+      'Состав: 82% нейлон, 18% спандекс (210 г/м²)',
+      'Логотип TEMPO SPORT на груди и на шортах',
+      'Плоские швы и карманы на молнии',
+    ],
+    deliveryNote: 'Доставка по Ташкенту 24 часа, примерка и обмен размера в течение 14 дней.',
+    imageUrl: '/src/assets/images/product_tempo_pro_compression_set_1797598519164.jpg',
+    inStock: true,
+  },
+  {
+    id: 'tempo-tech-tracksuit-set',
+    sku: 'TMP-AP-04',
+    name: 'Костюм Tempo Tech Track Logo',
+    category: 'gear',
+    categoryLabel: 'Одежда с логотипом',
+    tag: 'Зал и разминка',
+    priceUzs: 1_680_000,
+    priceUsd: 132,
+    shortDescription: 'Кофта-лонгслив на полумолнии и зауженные джоггеры со светоотражающим логотипом TEMPO SPORT.',
+    description:
+      'Универсальный тренировочный костюм для зала, разминки и дороги на тренировку. Эластичная влагоотводящая ткань не сковывает при приседаниях и выпадах, а светоотражающий логотип TEMPO SPORT и полоса на рукаве подчёркивают командный стиль.',
+    variants: ['S', 'M', 'L', 'XL'],
+    variantLabel: 'Размер',
+    specs: [
+      'Комплект: топ на 1/4 молнии + тренировочные джоггеры',
+      'Детали: логотип TEMPO SPORT на груди, рукаве и брюках',
+      'Боковые карманы на скрытой молнии для телефона и карты клуба',
+      'Эластичный пояс и манжеты с вентиляционными вставками',
+    ],
+    deliveryNote: 'Бесплатная доставка по Ташкенту за 24 часа и примерка перед выкупом.',
+    imageUrl: '/src/assets/images/product_tempo_tech_tracksuit_set_1797598520432.jpg',
     inStock: true,
   },
   {
@@ -346,75 +515,51 @@ export const CATALOG: Product[] = [
     inStock: true,
   },
   {
-    id: 'pulse-mini-recovery',
-    sku: 'TMP-RC-04',
-    name: 'Массажёр Pulse Mini',
+    id: 'tempo-gym-barrel-38',
+    sku: 'TMP-BG-04',
+    name: 'Сумка-дафл Tempo Gym Barrel 38L',
     category: 'gear',
-    categoryLabel: 'Восстановление',
-    tag: 'Хит продаж',
-    priceUzs: 1_530_000,
-    priceUsd: 120,
-    shortDescription: 'Компактный перкуссионный массажёр в алюминиевом корпусе с 6 насадками.',
+    categoryLabel: 'Сумки для зала',
+    tag: 'Для зала · 38L',
+    priceUzs: 1_390_000,
+    priceUsd: 109,
+    shortDescription: 'Вместительная цилиндрическая сумка для зала с отдельным вентилируемым отсеком под кроссовки.',
     description:
-      'Снимает мышечное напряжение после бега и силовых тренировок. Тихий бесщёточный мотор (до 42 дБ) и 4 уровня интенсивности до 3200 ударов в минуту.',
-    variants: ['Стандартный комплект (6 насадок)'],
-    variantLabel: 'Комплектация',
+      'Создана специально для регулярных визитов в тренажёрный зал: боковой отсек с люверсами изолирует обувь от чистой формы, металлическая фурнитура выдерживает тяжёлую экипировку, а широкая лямка с мягкой накладкой не давит на плечо.',
+    variants: ['Матовый чёрный / 38L'],
+    variantLabel: 'Исполнение',
     specs: [
-      'Амплитуда хода: 12 мм',
-      'Автономность: до 4 часов (USB-C)',
-      'Вес: 640 г, дорожный кейс в комплекте',
-      'Официальная гарантия 1 год',
+      'Объём: 38 л (помещается в стандартный шкафчик зала)',
+      'Материал: баллистический нейлон 1000D с водоотталкивающим слоем',
+      'Отдельный торцевой отсек для кроссовок с вентиляцией',
+      'Анодированные карабины и фирменный патч TEMPO',
     ],
-    deliveryNote: 'Бесплатная доставка по Ташкенту и по всему Узбекистану.',
-    imageUrl: '/src/assets/images/product_pulse_recovery_gun_1795094331836.jpg',
+    deliveryNote: 'Доставка по Ташкенту 24 часа, официальная гарантия 12 месяцев.',
+    imageUrl: '/src/assets/images/product_tempo_duffel_gym_bag_1797598520733.jpg',
     inStock: true,
   },
   {
-    id: 'club-unlimited-30',
-    sku: 'TMP-CL-05',
-    name: 'Абонемент на уроки самозащиты',
-    category: 'training',
-    categoryLabel: 'Самозащита',
-    tag: '12 занятий · 30 дней',
-    priceUzs: 950_000,
-    priceUsd: 75,
-    shortDescription: 'Практический курс самообороны в студии: постановка стойки, освобождение от захватов и работа на лапах.',
+    id: 'tempo-urban-sling-24',
+    sku: 'TMP-BG-05',
+    name: 'Спортивная сумка Tempo Urban Sling 24L',
+    category: 'gear',
+    categoryLabel: 'Сумки для зала',
+    tag: 'Компактная · 24L',
+    priceUzs: 1_120_000,
+    priceUsd: 88,
+    shortDescription: 'Лёгкая влагостойкая сумка для зала с внешним карманом под шейкер или бутылку и органайзером.',
     description:
-      'Месячный абонемент на 12 занятий по прикладной самозащите в мини-группах до 8 человек. Отработка контроля дистанции, безопасных падений, освобождения от захватов и реакции в стрессовых ситуациях под руководством инструктора.',
-    variants: ['Вечерняя группа (Вт/Чт/Сб)', 'Утренняя группа (Пн/Ср/Пт)'],
-    variantLabel: 'Расписание',
+      'Компактная сумка на каждый день, когда в зал нужно взять форму, полотенце, перчатки и бутылку воды. Матовый влагозащитный нейлон в цвете тёмно-синего сланца легко очищается, а внутренний карман на молнии защищает влажные вещи.',
+    variants: ['Тёмно-синий сланец / 24L'],
+    variantLabel: 'Исполнение',
     specs: [
-      '12 практических занятий по 75 минут за 30 дней',
-      'Мини-группы до 8 человек, уровень — с нуля и выше',
-      'Защитная экипировка и тренировочные лапы предоставляются',
-      'Заморозка абонемента до 7 дней',
+      'Объём: 24 л · вес 690 г',
+      'Внешний боковой рукав для бутылки или шейкера',
+      'Водонепроницаемый карман для влажной формы и полотенца',
+      'Съёмный плечевой ремень и светоотражающие вставки',
     ],
-    deliveryNote: 'Цифровой пропуск и расписание занятий приходят на email сразу после оплаты.',
-    imageUrl: '/src/assets/images/service_self_defense_lessons_1795966309422.jpg',
-    inStock: true,
-  },
-  {
-    id: 'personal-10k-pack',
-    sku: 'TMP-TR-06',
-    name: 'Пакет тренировок на физическую силу',
-    category: 'training',
-    categoryLabel: 'Тренировки',
-    tag: '8 сессий',
-    priceUzs: 1_780_000,
-    priceUsd: 140,
-    shortDescription: 'Индивидуальная силовая программа и 8 очных тренировок в зале с персональным тренером.',
-    description:
-      'Программа для системного роста базовой и функциональной физической силы. Включает стартовое тестирование, постановку техники работы со свободными весами, прогрессию нагрузок на 6 недель и 8 тренировок с тренером в студии.',
-    variants: ['Утренние слоты (07:00–10:00)', 'Вечерние слоты (18:00–21:00)'],
-    variantLabel: 'Время занятий',
-    specs: [
-      '8 персональных силовых тренировок по 60 минут',
-      'Постановка техники базовых упражнений со штангой и гирями',
-      'Индивидуальный план прогрессии рабочих весов',
-      'Срок использования пакета: 60 дней',
-    ],
-    deliveryNote: 'Тренер связывается в течение 2 часов после подтверждения оплаты.',
-    imageUrl: '/src/assets/images/service_strength_training_pack_1795966102435.jpg',
+    deliveryNote: 'Доставка по Ташкенту 24 часа, гарантия на швы и молнии 12 месяцев.',
+    imageUrl: '/src/assets/images/product_tempo_weekender_sling_bag_1797598520802.jpg',
     inStock: true,
   },
 ];
@@ -519,9 +664,9 @@ export const BUSINESS_INFO = {
   returnPolicy:
     'Возврат и обмен экипировки возможен в течение 14 дней при сохранении товарного вида и бирок. Для кроссовок доступна примерка в студии или при курьерской доставке. Клубный абонемент можно заморозить на срок до 7 дней (Pro) или до 14 дней (VIP).',
   sizingAdvice:
-    'Все кроссовки Tempo (Carbon Pro, Glide Daily, Trail Grip X, Lift Studio) идут размер в размер (EU). Для длительных пробежек от 15 км и трейлов рекомендуем брать на полразмера больше (запас 5–7 мм по стельке), а для силовых тренировок в Lift Studio — точный размер для плотной фиксации стопы. Одежда Aero Dry имеет анатомическую спортивную посадку: между размерами лучше выбрать больший.',
+    'Все кроссовки Tempo (Carbon Pro, Glide Daily, Trail Grip X, Lift Studio, Sprint Spike X, Cloud Recovery) идут размер в размер (EU). Для длительных пробежек от 15 км и трейлов рекомендуем брать на полразмера больше (запас 5–7 мм по стельке), а для силовых тренировок в Lift Studio — точный размер для плотной фиксации стопы. Одежда Aero Dry, Pro Compression Logo и Tech Track Logo имеет спортивную посадку: между размерами лучше выбрать больший.',
   paymentRules:
-    'Принимаем международные карты Visa и Mastercard через Stripe (списание в USD) и локальные карты Uzcard / Humo через Payme, Click и Multicard (списание в UZS). Заказ и переход подписки (Free → Pro → VIP) подтверждаются на сервере строго после проверки подписи webhook/callback от платёжного провайдера. Неоплаченные или отменённые попытки не сохраняются и не меняют тариф.',
+    'Принимаем оплату банковскими картами Visa, Mastercard, Apple Pay и Google Pay через официальную защищённую страницу Stripe Checkout (списание в USD с отображением цены в UZS и USD). Данные карты вводятся только на стороне Stripe и не передаются на сервер магазина. Неоплаченные или отменённые попытки не сохраняются и не меняют тариф.',
 };
 
 export function formatUzs(amount: number): string {

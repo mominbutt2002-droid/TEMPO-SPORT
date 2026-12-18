@@ -215,9 +215,9 @@ export function CartDrawer({
               <div className="pt-2 border-t border-black/[0.08] dark:border-white/10 flex justify-between items-baseline font-bold text-[#111214] dark:text-[#F1F5F9]">
                 <span>Итого к оплате</span>
                 <div className="text-right">
-                  <div>{formatUzs(totals.totalUzs)}</div>
+                  <div>{formatUsd(totals.totalUsd)} · Stripe</div>
                   <div className="text-xs font-medium text-[#5A5E66] dark:text-[#94A3B8]">
-                    или {formatUsd(totals.totalUsd)} через Stripe
+                    эквивалент {formatUzs(totals.totalUzs)}
                   </div>
                 </div>
               </div>

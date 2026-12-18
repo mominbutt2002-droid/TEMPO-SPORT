@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Check, MessageSquare, Plus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, Check, Loader2, MessageSquare, Plus } from 'lucide-react';
 import {
   BUSINESS_INFO,
   CATALOG,
@@ -17,11 +17,36 @@ import { Header } from './components/Header';
 import { SafeImage } from './components/SafeImage';
 import { ProductModal } from './components/ProductModal';
 import { CartDrawer } from './components/CartDrawer';
-import { CheckoutModal } from './components/CheckoutModal';
+import {
+  CheckoutModal,
+  type CheckoutExternalResult,
+} from './components/CheckoutModal';
 import { SubscriptionsSection } from './components/SubscriptionsSection';
 import { SupportAgentWidget } from './components/SupportAgentWidget';
 import { AdminDashboard } from './components/AdminDashboard';
 import { useTheme } from './hooks/useTheme';
+
+const CART_STORAGE_KEY = 'tempo-cart-v1';
+
+function loadSavedCart(): CartItem[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(CART_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (i): i is CartItem =>
+        Boolean(i) &&
+        typeof i.productId === 'string' &&
+        typeof i.variant === 'string' &&
+        typeof i.quantity === 'number' &&
+        i.quantity > 0
+    );
+  } catch {
+    return [];
+  }
+}
 
 type CategoryFilter = 'all' | 'footwear' | ProductCategory;
 
@@ -44,10 +69,13 @@ export default function App() {
   const [isAdminView, setIsAdminView] = useState<boolean>(() => isAdminLocation());
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [filter, setFilter] = useState<CategoryFilter>('all');
-  const [cart, setCart] = useState<CartItem[]>([]);
+  const [cart, setCart] = useState<CartItem[]>(() => loadSavedCart());
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [checkoutExternalResult, setCheckoutExternalResult] =
+    useState<CheckoutExternalResult | null>(null);
+  const [verifyingStripeReturn, setVerifyingStripeReturn] = useState(false);
   const [checkoutSubscriptionPlan, setCheckoutSubscriptionPlan] =
     useState<SubscriptionPlan | null>(null);
   const [subscription, setSubscription] = useState<SubscriptionState | null>(null);
@@ -57,6 +85,7 @@ export default function App() {
   const [orders, setOrders] = useState<ConfirmedOrder[]>([]);
   const [catalogStock, setCatalogStock] = useState<Record<string, boolean>>({});
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const stripeReturnHandledRef = useRef(false);
 
   useEffect(() => {
     const syncRoute = () => setIsAdminView(isAdminLocation());
@@ -114,6 +143,97 @@ export default function App() {
     fetchOrders();
     fetchSubscription();
   }, [fetchOrders, fetchSubscription, isAdminView]);
+
+  useEffect(() => {
+    try {
+      if (cart.length === 0) {
+        window.localStorage.removeItem(CART_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(cart));
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [cart]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || stripeReturnHandledRef.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const checkoutParam = params.get('checkout');
+    const stripeSessionId = params.get('session_id')?.trim() || '';
+    const orderSession = params.get('order_session')?.trim() || '';
+
+    if (!checkoutParam) return;
+    stripeReturnHandledRef.current = true;
+
+    const cleanUrl = `${window.location.pathname || '/'}${window.location.hash || ''}`;
+    try {
+      window.history.replaceState({}, '', cleanUrl);
+    } catch {
+      // ignore history errors
+    }
+
+    if (checkoutParam === 'success' && stripeSessionId.startsWith('cs_')) {
+      setVerifyingStripeReturn(true);
+      fetch(
+        `/api/payments/stripe/verify-session?session_id=${encodeURIComponent(stripeSessionId)}`
+      )
+        .then(async (res) => {
+          const data = await res.json();
+          if (res.ok && data.saved && data.order) {
+            const confirmed = data.order as ConfirmedOrder;
+            if (!confirmed.subscriptionUpgrade) {
+              setCart([]);
+            }
+            if (data.subscription) {
+              setSubscription(data.subscription as SubscriptionState);
+            } else if (confirmed.subscriptionUpgrade) {
+              fetchSubscription();
+            }
+            setOrders((prev) => [
+              confirmed,
+              ...prev.filter((o) => o.orderNumber !== confirmed.orderNumber),
+            ]);
+            fetchOrders();
+            setCheckoutSubscriptionPlan(null);
+            setCheckoutExternalResult({ type: 'success', order: confirmed });
+            setCheckoutOpen(true);
+          } else {
+            setCheckoutExternalResult({
+              type: 'error',
+              message:
+                data?.reason ||
+                data?.error ||
+                'Оплата не была подтверждена Stripe.',
+            });
+            setCheckoutOpen(true);
+          }
+        })
+        .catch(() => {
+          setCheckoutExternalResult({
+            type: 'error',
+            message: 'Не удалось проверить статус оплаты Stripe.',
+          });
+          setCheckoutOpen(true);
+        })
+        .finally(() => {
+          setVerifyingStripeReturn(false);
+        });
+    } else if (checkoutParam === 'cancelled') {
+      if (orderSession.startsWith('chk_')) {
+        fetch('/api/payments/stripe/cancel-session', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sessionId: orderSession }),
+        }).catch(() => {
+          // ignore cleanup errors
+        });
+      }
+      setCheckoutSubscriptionPlan(null);
+      setCheckoutExternalResult({ type: 'cancelled' });
+      setCheckoutOpen(true);
+    }
+  }, [fetchOrders, fetchSubscription]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -185,30 +305,6 @@ export default function App() {
     );
   };
 
-  const handleOrderConfirmed = (
-    order: ConfirmedOrder,
-    updatedSubscription?: SubscriptionState
-  ) => {
-    if (!order.subscriptionUpgrade) {
-      setCart([]);
-    }
-    if (updatedSubscription) {
-      setSubscription(updatedSubscription);
-      if (order.subscriptionUpgrade) {
-        const fromLabel = (order.subscriptionUpgrade.fromTier || 'free').toUpperCase();
-        const toLabel = order.subscriptionUpgrade.toTier.toUpperCase();
-        showToast(`Подписка обновлена: ${fromLabel} → ${toLabel}`);
-      }
-    } else if (order.subscriptionUpgrade) {
-      fetchSubscription();
-    }
-    setOrders((prev) => [
-      order,
-      ...prev.filter((o) => o.orderNumber !== order.orderNumber),
-    ]);
-    fetchOrders();
-  };
-
   const totalCartCount = useMemo(
     () => cart.reduce((sum, item) => sum + item.quantity, 0),
     [cart]
@@ -273,10 +369,10 @@ export default function App() {
                     Экипировка и тренировки для стабильного темпа
                   </h1>
                   <p className="mt-5 text-base text-[#3F434A] dark:text-[#CBD5E1] leading-relaxed max-w-[44ch]">
-                    Карбоновые кроссовки, дышащая форма, устройства для
-                    восстановления и клубные абонементы в одном пространстве.
-                    Мгновенная AI-поддержка и защищённая оплата картами всего
-                    мира и Узбекистана.
+                    Карбоновые кроссовки, дышащая форма, снаряжение для зала и
+                    клубные абонементы в одном пространстве. Мгновенная
+                    AI-поддержка и защищённая оплата банковскими картами через
+                    Stripe.
                   </p>
                 </div>
 
@@ -323,10 +419,10 @@ export default function App() {
               </div>
               <div>
                 <div className="font-[var(--font-display)] text-2xl font-semibold text-[#111214] dark:text-[#F1F5F9] tabular-nums">
-                  4 провайдера
+                  Stripe
                 </div>
                 <div className="text-xs text-[#5A5E66] dark:text-[#94A3B8] mt-1 leading-relaxed">
-                  Stripe (Visa/MC) и Payme, Click, Multicard
+                  Защищённая оплата картами Visa и Mastercard
                 </div>
               </div>
               <div>
@@ -355,6 +451,7 @@ export default function App() {
           loading={subscriptionLoading}
           resetting={subscriptionResetting}
           onUpgradePlan={(plan) => {
+            setCheckoutExternalResult(null);
             setCheckoutSubscriptionPlan(plan);
             setCheckoutOpen(true);
           }}
@@ -420,7 +517,7 @@ export default function App() {
                   Новогодние скидки на всю спортивную обувь TEMPO SPORT
                 </p>
                 <span className="text-xs text-[#5A5E66] dark:text-[#94A3B8]">
-                  Скидка уже применена к ценам всех 4 моделей кроссовок и учитывается при оплате.
+                  Скидка уже применена к ценам всех 6 моделей кроссовок и учитывается при оплате.
                 </span>
               </div>
               {filter !== 'footwear' && (
@@ -540,7 +637,7 @@ export default function App() {
           </div>
         </section>
 
-        {/* 3. Club & Studio Craftsmanship Band */}
+        {/* 5. Club & Studio Craftsmanship Band */}
         <section
           id="club"
           className="py-16 sm:py-20 border-t border-black/[0.08] dark:border-white/10 bg-white dark:bg-[#131C31]"
@@ -670,6 +767,19 @@ export default function App() {
         onAddToCart={(product, variant) => handleAddToCart(product, variant)}
       />
 
+      {verifyingStripeReturn && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-black/55 dark:bg-black/75 backdrop-blur-[2px]"
+        >
+          <div className="px-6 py-5 rounded-xl bg-white dark:bg-[#131C31] border border-black/[0.08] dark:border-white/10 shadow-xl inline-flex items-center gap-3 text-sm font-medium text-[#111214] dark:text-[#F1F5F9]">
+            <Loader2 className="w-5 h-5 animate-spin text-[#1D4ED8] dark:text-[#60A5FA]" />
+            <span>Проверяем статус оплаты Stripe...</span>
+          </div>
+        </div>
+      )}
+
       <CartDrawer
         open={cartOpen}
         items={cart}
@@ -678,6 +788,7 @@ export default function App() {
         onRemoveItem={handleRemoveItem}
         onProceedToCheckout={() => {
           setCartOpen(false);
+          setCheckoutExternalResult(null);
           setCheckoutSubscriptionPlan(null);
           setCheckoutOpen(true);
         }}
@@ -688,11 +799,12 @@ export default function App() {
         items={cart}
         subscriptionPlan={checkoutSubscriptionPlan}
         currentTier={subscription?.currentTier ?? 'free'}
+        externalResult={checkoutExternalResult}
         onClose={() => {
           setCheckoutOpen(false);
           setCheckoutSubscriptionPlan(null);
+          setCheckoutExternalResult(null);
         }}
-        onOrderConfirmed={handleOrderConfirmed}
       />
 
       <SupportAgentWidget

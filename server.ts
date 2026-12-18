@@ -9,7 +9,7 @@ import fs from 'fs';
 import path from 'path';
 import Stripe from 'stripe';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import {
   BUSINESS_INFO,
   CATALOG,
@@ -37,6 +37,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.join(__dirname, 'data');
 const ORDERS_FILE = path.join(DATA_DIR, 'orders.json');
+const PENDING_SESSIONS_FILE = path.join(DATA_DIR, 'pending-sessions.json');
 const SUBSCRIPTION_FILE = path.join(DATA_DIR, 'subscription.json');
 const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'admin-auth.json');
 
@@ -156,30 +157,35 @@ function getClientKey(req: Request): string {
   return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
-// Sandbox secrets used ONLY to demonstrate genuine HMAC/Basic/MD5 signature
-// verification when real merchant credentials are not provided in env.
-const SANDBOX_STRIPE_WEBHOOK_SECRET =
-  process.env.STRIPE_WEBHOOK_SECRET || 'whsec_tempo_sandbox_signing_key';
-const SANDBOX_PAYME_MERCHANT_ID =
-  process.env.PAYME_MERCHANT_ID || '65f1a9c2e8b4001tempo';
-const SANDBOX_PAYME_KEY =
-  process.env.PAYME_SECRET_KEY || 'payme_sandbox_merchant_key';
-const SANDBOX_CLICK_SERVICE_ID = process.env.CLICK_SERVICE_ID || '31490';
-const SANDBOX_CLICK_MERCHANT_ID = process.env.CLICK_MERCHANT_ID || '19842';
-const SANDBOX_CLICK_SECRET_KEY =
-  process.env.CLICK_SECRET_KEY || 'click_sandbox_secret_key';
-const SANDBOX_MULTICARD_STORE_ID = process.env.MULTICARD_STORE_ID || '8841';
-const SANDBOX_MULTICARD_SECRET =
-  process.env.MULTICARD_SECRET || 'multicard_sandbox_hmac_secret';
-
 const stripeSecretKey = process.env.STRIPE_SECRET_KEY?.trim() || '';
+const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
 const stripeClient = stripeSecretKey ? new Stripe(stripeSecretKey) : null;
 const isStripeTestKey = stripeSecretKey.startsWith('sk_test_');
+const isStripeLiveKey = stripeSecretKey.startsWith('sk_live_');
+const isStripeWebhookConfigured = Boolean(stripeWebhookSecret);
+
+function getStripeConfigSummary() {
+  const keyType: 'live' | 'test' | 'unconfigured' = isStripeLiveKey
+    ? 'live'
+    : isStripeTestKey || stripeClient
+      ? 'test'
+      : 'unconfigured';
+  return {
+    configured: Boolean(stripeClient),
+    mode: keyType,
+    keyType,
+    webhookConfigured: isStripeWebhookConfigured,
+    currency: 'USD' as const,
+    webhookEndpoint: '/api/webhooks/stripe',
+    protocol: 'Stripe Hosted Checkout + Webhook (HMAC-SHA256)',
+  };
+}
 
 interface PendingPaymentSession {
   sessionId: string;
+  stripeSessionId?: string;
   provider: PaymentProvider;
-  mode: 'live' | 'sandbox';
+  mode: 'live' | 'test' | 'unconfigured';
   customer: CustomerDetails;
   items: OrderLineItem[];
   subtotalUzs: number;
@@ -192,19 +198,110 @@ interface PendingPaymentSession {
   amountUsdCents: number;
   createdAt: number;
   expiresAt: string;
-  gatewayData: CheckoutSessionPayload['gatewayData'];
-  paymeTx?: {
-    id: string;
-    state: number;
-    createTime: number;
-  };
-  clickPrepareId?: number;
   subscriptionPlanId?: 'pro' | 'vip';
   protocolTrace: PaymentProtocolStep[];
 }
 
-// Ephemeral unpaid checkout intents — NEVER written to orders.json.
+// Ephemeral unpaid checkout sessions — persisted separately so browser redirects
+// to Stripe Checkout survive server restarts, and NEVER written to orders.json.
 const pendingSessions = new Map<string, PendingPaymentSession>();
+
+function loadPendingSessionsFromDisk(): void {
+  try {
+    if (!fs.existsSync(PENDING_SESSIONS_FILE)) return;
+    const raw = fs.readFileSync(PENDING_SESSIONS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as PendingPaymentSession[];
+    if (!Array.isArray(parsed)) return;
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    for (const s of parsed) {
+      if (s && typeof s.sessionId === 'string' && s.createdAt > cutoff) {
+        pendingSessions.set(s.sessionId, s);
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load pending sessions:', err);
+  }
+}
+
+function flushPendingSessionsToDisk(): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(
+      PENDING_SESSIONS_FILE,
+      JSON.stringify(Array.from(pendingSessions.values()), null, 2),
+      'utf-8'
+    );
+  } catch (err) {
+    console.error('Failed to write pending sessions:', err);
+  }
+}
+
+function setPendingSession(session: PendingPaymentSession): void {
+  pendingSessions.set(session.sessionId, session);
+  flushPendingSessionsToDisk();
+}
+
+function deletePendingSession(sessionId: string): void {
+  if (pendingSessions.delete(sessionId)) {
+    flushPendingSessionsToDisk();
+  }
+}
+
+loadPendingSessionsFromDisk();
+
+function sanitizeOrderForCustomer(order: ConfirmedOrder): ConfirmedOrder {
+  const { protocolTrace: _omit, ...rest } = order;
+  return rest;
+}
+
+function resolveSafeReturnOrigin(req: Request): string {
+  const candidateOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+  if (candidateOrigin) {
+    try {
+      const parsed = new URL(candidateOrigin);
+      if (
+        (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+        /^[a-zA-Z0-9.-]+(:\d+)?$/.test(parsed.host)
+      ) {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid origin header
+    }
+  }
+
+  const rawHost =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0]?.trim()
+      : undefined) ||
+    req.get('host') ||
+    '';
+  const rawProto =
+    typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0]?.trim()
+      : req.protocol;
+
+  if (
+    rawHost &&
+    /^[a-zA-Z0-9.-]+(:\d+)?$/.test(rawHost) &&
+    (rawProto === 'https' || rawProto === 'http')
+  ) {
+    return `${rawProto}://${rawHost}`;
+  }
+
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl && envUrl !== 'MY_APP_URL') {
+    try {
+      return new URL(envUrl).origin;
+    } catch {
+      // ignore malformed APP_URL
+    }
+  }
+
+  return `http://localhost:${PORT}`;
+}
 
 // In-memory audit log of rejected/cancelled payment attempts (never saved as orders).
 const rejectedEvents: PaymentAuditEvent[] = [];
@@ -363,17 +460,12 @@ function applyVerifiedSubscriptionUpgrade(params: {
   return { previousTier, updated };
 }
 
-function providerDisplayName(provider: PaymentProvider): string {
-  switch (provider) {
-    case 'stripe':
-      return 'Stripe (Visa / Mastercard)';
-    case 'payme':
-      return 'Payme (Uzcard / Humo)';
-    case 'click':
-      return 'Click (Uzcard / Humo)';
-    case 'multicard':
-      return 'Multicard (Uzcard / Humo)';
-  }
+function providerDisplayName(_provider: PaymentProvider | string): string {
+  return isStripeLiveKey
+    ? 'Stripe (Visa / Mastercard)'
+    : isStripeTestKey
+      ? 'Stripe Test (Visa / Mastercard)'
+      : 'Stripe';
 }
 
 function nowIso(): string {
@@ -456,7 +548,7 @@ function persistVerifiedOrder(params: {
     providerTransactionId: params.providerTransactionId,
     paymentStatus: 'paid',
     fulfillmentStatus: 'new',
-    currencyCharged: params.session.provider === 'stripe' ? 'USD' : 'UZS',
+    currencyCharged: 'USD',
     amountUzs: params.session.amountUzs,
     amountUsd: params.session.amountUsd,
     shippingUzs: params.session.shippingUzs,
@@ -470,55 +562,24 @@ function persistVerifiedOrder(params: {
   };
 
   writeConfirmedOrders([order, ...existingOrders]);
-  pendingSessions.delete(params.session.sessionId);
+  deletePendingSession(params.session.sessionId);
   return order;
 }
 
-function computeStripeSandboxSignature(rawBody: string, timestamp: string): string {
-  const signedPayload = `${timestamp}.${rawBody}`;
-  return crypto
-    .createHmac('sha256', SANDBOX_STRIPE_WEBHOOK_SECRET)
-    .update(signedPayload)
-    .digest('hex');
-}
-
-function computeClickSign(params: {
-  clickTransId: string;
-  serviceId: string;
-  merchantTransId: string;
-  merchantPrepareId?: string;
-  amount: string;
-  action: string;
-  signTime: string;
-}): string {
-  const base =
-    params.action === '1'
-      ? `${params.clickTransId}${params.serviceId}${SANDBOX_CLICK_SECRET_KEY}${params.merchantTransId}${params.merchantPrepareId ?? ''}${params.amount}${params.action}${params.signTime}`
-      : `${params.clickTransId}${params.serviceId}${SANDBOX_CLICK_SECRET_KEY}${params.merchantTransId}${params.amount}${params.action}${params.signTime}`;
-  return crypto.createHash('md5').update(base).digest('hex');
-}
-
-function computeMulticardSign(params: {
-  storeId: string;
-  invoiceId: string;
-  amountTiyin: number;
-}): string {
-  const payload = `${params.storeId}:${params.invoiceId}:${params.amountTiyin}`;
-  return crypto
-    .createHmac('sha256', SANDBOX_MULTICARD_SECRET)
-    .update(payload)
-    .digest('hex');
-}
-
-// Cleanup expired unpaid sessions every 5 minutes (never saved as orders)
+// Cleanup expired unpaid sessions every 30 minutes (24h TTL matching Stripe Checkout)
 setInterval(() => {
   const now = Date.now();
+  let changed = false;
   for (const [id, session] of pendingSessions.entries()) {
-    if (now - session.createdAt > 15 * 60 * 1000) {
+    if (now - session.createdAt > 24 * 60 * 60 * 1000) {
       pendingSessions.delete(id);
+      changed = true;
     }
   }
-}, 5 * 60 * 1000);
+  if (changed) {
+    flushPendingSessionsToDisk();
+  }
+}, 30 * 60 * 1000);
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -535,32 +596,28 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-function buildSupportSystemInstruction(
-  cartSummary?: string,
-  recentOrderNumbers?: string[]
-): string {
-  const catalogLines = CATALOG.map((p) => {
-    const discountNote =
-      p.discountPercent && p.originalPriceUzs && p.originalPriceUsd
-        ? ` (${p.discountLabel || `скидка −${p.discountPercent}%`}, обычная цена ${p.originalPriceUzs.toLocaleString('ru-RU')} UZS / $${p.originalPriceUsd})`
-        : '';
-    return `- ${p.name} (SKU: ${p.sku}, категория: ${p.categoryLabel}): ${p.priceUzs.toLocaleString('ru-RU')} UZS / $${p.priceUsd}${discountNote}. Варианты: ${p.variants.join(', ')}. ${p.shortDescription} Характеристики: ${p.specs.join('; ')}. ${p.deliveryNote}`;
-  }).join('\n');
+const STATIC_SUPPORT_CATALOG_LINES = CATALOG.map((p) => {
+  const discountNote =
+    p.discountPercent && p.originalPriceUzs && p.originalPriceUsd
+      ? ` (−${p.discountPercent}%, была ${p.originalPriceUzs.toLocaleString('ru-RU')} UZS / $${p.originalPriceUsd})`
+      : '';
+  return `- ${p.name} (${p.sku}, ${p.categoryLabel}): ${p.priceUzs.toLocaleString('ru-RU')} UZS / $${p.priceUsd}${discountNote}. Варианты: ${p.variants.join(', ')}. ${p.shortDescription}`;
+}).join('\n');
 
-  const subscriptionLines = SUBSCRIPTION_PLANS.map(
-    (s) =>
-      `- ${s.name}: ${s.priceUzs === 0 ? 'Бесплатно (0 UZS)' : `${s.priceUzs.toLocaleString('ru-RU')} UZS / $${s.priceUsd} в месяц`}. ${s.summary} Условия: ${s.visitsLabel}; ${s.trainerLabel}; ${s.gymAccessLabel}; ${s.freezeLabel}.`
-  ).join('\n');
+const STATIC_SUBSCRIPTION_LINES = SUBSCRIPTION_PLANS.map(
+  (s) =>
+    `- ${s.name}: ${s.priceUzs === 0 ? 'Бесплатно (0 UZS)' : `${s.priceUzs.toLocaleString('ru-RU')} UZS / $${s.priceUsd}/мес`}. ${s.visitsLabel}; ${s.trainerLabel}; ${s.gymAccessLabel}; заморозка: ${s.freezeLabel}.`
+).join('\n');
 
-  return `Ты — вежливый, точный и лаконичный AI-ассистент поддержки спортивного магазина и бегового клуба ${BUSINESS_INFO.brand} в Ташкенте.
+const STATIC_SUPPORT_KNOWLEDGE = `Ты — вежливый, точный и лаконичный AI-ассистент поддержки спортивного магазина и бегового клуба ${BUSINESS_INFO.brand} в Ташкенте.
 Отвечай на языке клиента (по умолчанию на русском, кратко и по делу — 2–5 предложений или компактный список).
 Используй ТОЛЬКО проверенные факты о магазине ниже. Не выдумывай скидки, промокоды или товары, которых нет в каталоге.
 
 ПОДПИСКИ ЗАЛА (FREE → PRO → VIP):
-${subscriptionLines}
+${STATIC_SUBSCRIPTION_LINES}
 
 КАТАЛОГ ${BUSINESS_INFO.brand}:
-${catalogLines}
+${STATIC_SUPPORT_CATALOG_LINES}
 
 АДРЕС И РЕЖИМ РАБОТЫ СТУДИИ:
 - Адрес: ${BUSINESS_INFO.address}
@@ -577,7 +634,13 @@ ${catalogLines}
 
 ОПЛАТА И ЗАКАЗЫ:
 - ${BUSINESS_INFO.paymentRules}
-- Если клиент спрашивает, почему заказ не появился после ошибки или отмены оплаты — объясни, что это защита от «пустых» заказов: заказ сохраняется в системе только после успешного серверного подтверждения от Stripe, Payme, Click или Multicard.
+- Если клиент спрашивает, почему заказ не появился после ошибки или отмены оплаты — объясни, что заказ сохраняется в системе только после подтверждения оплаты на странице Stripe.`;
+
+function buildSupportSystemInstruction(
+  cartSummary?: string,
+  recentOrderNumbers?: string[]
+): string {
+  return `${STATIC_SUPPORT_KNOWLEDGE}
 
 КОНТЕКСТ ТЕКУЩЕГО КЛИЕНТА:
 - Текущая корзина: ${cartSummary || 'пуста'}
@@ -598,47 +661,38 @@ async function startServer() {
     })
   );
 
-  // 1. Public payment integration config (never exposes secrets)
+  // 1. Public Stripe payment integration config (never exposes secrets)
   app.get('/api/payments/config', (_req: Request, res: Response) => {
+    const stripeConfig = getStripeConfigSummary();
     res.json({
+      stripe: stripeConfig,
       providers: {
-        stripe: {
-          mode: stripeClient ? 'live' : 'sandbox',
-          currency: 'USD',
-          webhookEndpoint: '/api/webhooks/stripe',
-          protocol: 'PaymentIntents + HMAC-SHA256 Webhook',
-        },
-        payme: {
-          mode: process.env.PAYME_SECRET_KEY ? 'live' : 'sandbox',
-          currency: 'UZS',
-          webhookEndpoint: '/api/webhooks/payme',
-          protocol: 'Merchant API JSON-RPC 2.0 (CheckPerform → Create → Perform)',
-        },
-        click: {
-          mode: process.env.CLICK_SECRET_KEY ? 'live' : 'sandbox',
-          currency: 'UZS',
-          webhookEndpoint: '/api/webhooks/click',
-          protocol: 'Shop API (Prepare action=0 → Complete action=1 + MD5 sign)',
-        },
-        multicard: {
-          mode: process.env.MULTICARD_SECRET ? 'live' : 'sandbox',
-          currency: 'UZS',
-          webhookEndpoint: '/api/webhooks/multicard',
-          protocol: 'Invoice API + HMAC-SHA256 Callback',
-        },
+        stripe: stripeConfig,
       },
       pendingUnpaidSessionsCount: pendingSessions.size,
       confirmedOrdersCount: readConfirmedOrders().length,
     });
   });
 
-  // 2. Create temporary unpaid payment session (DOES NOT save an order or upgrade tier!)
+  app.get('/api/payments/stripe/status', (_req: Request, res: Response) => {
+    res.json(getStripeConfigSummary());
+  });
+
+  // 2. Create real Stripe Hosted Checkout Session (DOES NOT save order or upgrade tier!)
   app.post('/api/payments/create-session', async (req: Request, res: Response) => {
     try {
-      const { items, customer, provider, subscriptionPlanId } = req.body as {
+      if (!stripeClient) {
+        return res.status(503).json({
+          error:
+            'Оплата через Stripe пока не активирована: добавьте STRIPE_SECRET_KEY в Settings → Secrets.',
+          code: 'STRIPE_NOT_CONFIGURED',
+        });
+      }
+
+      const { items, customer, provider = 'stripe', subscriptionPlanId } = req.body as {
         items?: CartItem[];
         customer?: CustomerDetails;
-        provider?: PaymentProvider;
+        provider?: string;
         subscriptionPlanId?: string;
       };
 
@@ -654,8 +708,10 @@ async function startServer() {
       if (!isSubscriptionCheckout && (!Array.isArray(items) || items.length === 0)) {
         return res.status(400).json({ error: 'Корзина пуста.' });
       }
-      if (!provider || !['stripe', 'payme', 'click', 'multicard'].includes(provider)) {
-        return res.status(400).json({ error: 'Выберите корректный способ оплаты.' });
+      if (provider !== 'stripe') {
+        return res
+          .status(400)
+          .json({ error: 'Доступна только оплата через Stripe.' });
       }
       if (
         !customer ||
@@ -719,63 +775,86 @@ async function startServer() {
       const sessionId = `chk_${crypto.randomBytes(8).toString('hex')}`;
       const amountTiyin = totals.totalUzs * 100;
       const amountUsdCents = Math.round(totals.totalUsd * 100);
-      const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+      if (amountUsdCents < 50) {
+        return res
+          .status(400)
+          .json({ error: 'Минимальная сумма оплаты через Stripe составляет $0.50.' });
+      }
 
-      let mode: 'live' | 'sandbox' = 'sandbox';
-      const gatewayData: CheckoutSessionPayload['gatewayData'] = {};
-
-      if (provider === 'stripe') {
-        if (stripeClient) {
-          mode = 'live';
-          const itemsSummary = lineItems
-            .map((i) => `${i.name} (${i.variant}) x${i.quantity}`)
-            .join(', ')
-            .slice(0, 480);
-          const intent = await stripeClient.paymentIntents.create({
-            amount: amountUsdCents,
+      const returnOrigin = resolveSafeReturnOrigin(req);
+      const stripeLineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = lineItems.map(
+        (item) => ({
+          price_data: {
             currency: 'usd',
-            description: `TEMPO SPORT · ${itemsSummary}`,
-            receipt_email: customer.email.trim(),
-            automatic_payment_methods: {
-              enabled: true,
-              allow_redirects: 'never',
+            product_data: {
+              name: item.name,
+              description: `${item.variant} · SKU ${item.sku}`.slice(0, 400),
             },
+            unit_amount: Math.round(item.unitPriceUsd * 100),
+          },
+          quantity: item.quantity,
+        })
+      );
+
+      if (totals.shippingUsd > 0) {
+        stripeLineItems.push({
+          price_data: {
+            currency: 'usd',
+            product_data: {
+              name: 'Курьерская доставка по Ташкенту (24 часа)',
+            },
+            unit_amount: Math.round(totals.shippingUsd * 100),
+          },
+          quantity: 1,
+        });
+      }
+
+      let stripeCheckout: Stripe.Checkout.Session;
+      try {
+        stripeCheckout = await stripeClient.checkout.sessions.create({
+          mode: 'payment',
+          line_items: stripeLineItems,
+          customer_email: customer.email.trim(),
+          client_reference_id: sessionId,
+          success_url: `${returnOrigin}/?checkout=success&session_id={CHECKOUT_SESSION_ID}`,
+          cancel_url: `${returnOrigin}/?checkout=cancelled&order_session=${encodeURIComponent(sessionId)}`,
+          metadata: {
+            sessionId,
+            customerName: customer.fullName.trim().slice(0, 200),
+            customerPhone: customer.phone.trim().slice(0, 64),
+            customerEmail: customer.email.trim().slice(0, 200),
+            ...(isSubscriptionCheckout ? { subscriptionTier: subscriptionPlanId } : {}),
+          },
+          payment_intent_data: {
             metadata: {
               sessionId,
-              customerName: customer.fullName.trim().slice(0, 200),
-              customerPhone: customer.phone.trim().slice(0, 64),
-              customerEmail: customer.email.trim().slice(0, 200),
-              itemsSummary,
+              ...(isSubscriptionCheckout ? { subscriptionTier: subscriptionPlanId } : {}),
             },
-          });
-          gatewayData.stripePaymentIntentId = intent.id;
-          gatewayData.stripeClientSecret = intent.client_secret ?? undefined;
-        } else {
-          const piId = `pi_${crypto.randomBytes(10).toString('hex')}`;
-          gatewayData.stripePaymentIntentId = piId;
-          gatewayData.stripeClientSecret = `${piId}_secret_${crypto.randomBytes(8).toString('hex')}`;
-        }
-      } else if (provider === 'payme') {
-        mode = process.env.PAYME_SECRET_KEY ? 'live' : 'sandbox';
-        const paymeParams = Buffer.from(
-          `m=${SANDBOX_PAYME_MERCHANT_ID};ac.session_id=${sessionId};a=${amountTiyin}`
-        ).toString('base64');
-        gatewayData.paymeMerchantId = SANDBOX_PAYME_MERCHANT_ID;
-        gatewayData.paymeCheckoutUrl = `https://checkout.paycom.uz/${paymeParams}`;
-      } else if (provider === 'click') {
-        mode = process.env.CLICK_SECRET_KEY ? 'live' : 'sandbox';
-        gatewayData.clickServiceId = SANDBOX_CLICK_SERVICE_ID;
-        gatewayData.clickMerchantId = SANDBOX_CLICK_MERCHANT_ID;
-        gatewayData.clickCheckoutUrl = `https://my.click.uz/services/pay?service_id=${SANDBOX_CLICK_SERVICE_ID}&merchant_id=${SANDBOX_CLICK_MERCHANT_ID}&amount=${totals.totalUzs}&transaction_param=${sessionId}`;
-      } else if (provider === 'multicard') {
-        mode = process.env.MULTICARD_SECRET ? 'live' : 'sandbox';
-        gatewayData.multicardStoreId = SANDBOX_MULTICARD_STORE_ID;
-        gatewayData.multicardInvoiceId = `mc_inv_${crypto.randomBytes(6).toString('hex')}`;
+          },
+        });
+      } catch (stripeErr) {
+        console.error('Stripe Checkout Session create failed:', stripeErr);
+        return res.status(502).json({
+          error:
+            'Не удалось создать страницу оплаты Stripe Checkout. Проверьте корректность STRIPE_SECRET_KEY в Settings → Secrets.',
+        });
       }
+
+      if (!stripeCheckout.url) {
+        return res.status(502).json({
+          error: 'Stripe не вернул ссылку на страницу оплаты.',
+        });
+      }
+
+      const mode: 'live' | 'test' = isStripeLiveKey ? 'live' : 'test';
+      const expiresAt = new Date(
+        (stripeCheckout.expires_at || Math.floor(Date.now() / 1000) + 24 * 60 * 60) * 1000
+      ).toISOString();
 
       const pending: PendingPaymentSession = {
         sessionId,
-        provider,
+        stripeSessionId: stripeCheckout.id,
+        provider: 'stripe',
         mode,
         customer: {
           fullName: customer.fullName.trim(),
@@ -795,27 +874,28 @@ async function startServer() {
         amountUsdCents,
         createdAt: Date.now(),
         expiresAt,
-        gatewayData,
         ...(isSubscriptionCheckout ? { subscriptionPlanId } : {}),
         protocolTrace: [
           {
-            step: 'Создана временная платёжная сессия',
-            endpoint: 'POST /api/payments/create-session',
+            step: `Создана Stripe Checkout Session (${stripeCheckout.id})`,
+            endpoint: 'POST https://api.stripe.com/v1/checkout/sessions',
             status: 'info',
             detail: isSubscriptionCheckout
-              ? `Сессия ${sessionId} для перехода на тариф ${subscriptionPlanId.toUpperCase()} открыта в памяти. Тариф ещё НЕ изменён.`
-              : `Сессия ${sessionId} открыта в памяти (TTL 15 мин). Заказ в БД ещё НЕ создан.`,
+              ? `Сессия ${sessionId} для перехода на тариф ${subscriptionPlanId.toUpperCase()} открыта. Тариф ещё НЕ изменён.`
+              : `Сессия ${sessionId} открыта на $${totals.totalUsd} (${totals.totalUzs.toLocaleString('ru-RU')} UZS). Клиент направлен в Stripe Checkout.`,
             timestamp: nowIso(),
           },
         ],
       };
 
-      pendingSessions.set(sessionId, pending);
+      setPendingSession(pending);
 
       const responsePayload: CheckoutSessionPayload = {
         sessionId,
-        provider,
+        provider: 'stripe',
         mode,
+        checkoutUrl: stripeCheckout.url,
+        stripeSessionId: stripeCheckout.id,
         amountUzs: pending.amountUzs,
         amountTiyin: pending.amountTiyin,
         amountUsd: pending.amountUsd,
@@ -823,7 +903,6 @@ async function startServer() {
         shippingUzs: pending.shippingUzs,
         shippingUsd: pending.shippingUsd,
         expiresAt: pending.expiresAt,
-        gatewayData: pending.gatewayData,
       };
 
       return res.status(201).json(responsePayload);
@@ -831,12 +910,142 @@ async function startServer() {
       console.error('Create payment session error:', err);
       return res
         .status(500)
-        .json({ error: 'Не удалось инициализировать платёжную сессию.' });
+        .json({ error: 'Не удалось инициализировать оплату Stripe.' });
     }
   });
 
-  // 3. Stripe Webhook Handler (persists order ONLY on verified payment_intent.succeeded)
+  // 3. Server-side Stripe Checkout verification when customer returns to success_url
+  app.get('/api/payments/stripe/verify-session', async (req: Request, res: Response) => {
+    try {
+      if (!stripeClient) {
+        return res.status(503).json({
+          saved: false,
+          error: 'Stripe не настроен на сервере.',
+        });
+      }
+
+      const stripeSessionId =
+        typeof req.query.session_id === 'string' ? req.query.session_id.trim() : '';
+
+      if (!stripeSessionId || !stripeSessionId.startsWith('cs_') || stripeSessionId.length > 200) {
+        return res.status(400).json({
+          saved: false,
+          error: 'Некорректный идентификатор сессии Stripe.',
+        });
+      }
+
+      const cs = await stripeClient.checkout.sessions.retrieve(stripeSessionId, {
+        expand: ['payment_intent'],
+      });
+
+      if (cs.payment_status !== 'paid') {
+        return res.json({
+          saved: false,
+          status: cs.payment_status,
+          reason: 'Оплата ещё не подтверждена Stripe.',
+        });
+      }
+
+      const sessionId =
+        cs.metadata?.sessionId ||
+        (typeof cs.client_reference_id === 'string' ? cs.client_reference_id : '');
+      const paymentIntentId =
+        typeof cs.payment_intent === 'string'
+          ? cs.payment_intent
+          : cs.payment_intent?.id || cs.id;
+
+      if (!sessionId) {
+        return res.status(400).json({
+          saved: false,
+          error: 'В сессии Stripe отсутствует ссылка на заказ.',
+        });
+      }
+
+      const existing = readConfirmedOrders().find(
+        (o) => o.sessionId === sessionId || o.providerTransactionId === paymentIntentId
+      );
+      if (existing) {
+        return res.json({
+          saved: true,
+          idempotent: true,
+          order: sanitizeOrderForCustomer(existing),
+          subscription: readSubscriptionState(),
+        });
+      }
+
+      const session = pendingSessions.get(sessionId);
+      if (!session) {
+        return res.status(404).json({
+          saved: false,
+          error: 'Сессия оформления заказа не найдена или устарела.',
+        });
+      }
+
+      if (cs.amount_total !== null && cs.amount_total !== session.amountUsdCents) {
+        recordRejectedAttempt(
+          session,
+          'declined',
+          `Несоответствие суммы Stripe (${cs.amount_total} vs ${session.amountUsdCents} cents)`
+        );
+        return res.status(400).json({
+          saved: false,
+          reason: 'Сумма оплаты в Stripe не совпадает с суммой заказа.',
+        });
+      }
+
+      session.protocolTrace.push({
+        step: 'Stripe Checkout Session Verified',
+        endpoint: 'GET /api/payments/stripe/verify-session',
+        status: 'verified',
+        detail: `Stripe API подтвердил payment_status=paid для ${cs.id} (${paymentIntentId}).`,
+        timestamp: nowIso(),
+      });
+
+      const order = persistVerifiedOrder({
+        session,
+        providerTransactionId: paymentIntentId,
+        verificationMethod: 'Stripe Hosted Checkout Verified (payment_status=paid)',
+      });
+
+      return res.json({
+        saved: true,
+        order: sanitizeOrderForCustomer(order),
+        subscription: readSubscriptionState(),
+      });
+    } catch (err) {
+      console.error('Verify Stripe session error:', err);
+      return res.status(502).json({
+        saved: false,
+        error: 'Не удалось проверить статус оплаты в Stripe.',
+      });
+    }
+  });
+
+  // 4. Clean up cancelled Checkout session when customer cancels on Stripe page
+  app.post('/api/payments/stripe/cancel-session', (req: Request, res: Response) => {
+    const { sessionId } = req.body as { sessionId?: string };
+    if (typeof sessionId === 'string' && sessionId.startsWith('chk_')) {
+      const session = pendingSessions.get(sessionId);
+      if (session) {
+        recordRejectedAttempt(
+          session,
+          'cancelled',
+          'Покупатель отменил оплату на странице Stripe Checkout.'
+        );
+        deletePendingSession(sessionId);
+      }
+    }
+    return res.json({ ok: true });
+  });
+
+  // 5. Production Stripe Webhook Handler (requires STRIPE_WEBHOOK_SECRET)
   app.post('/api/webhooks/stripe', (req: Request, res: Response) => {
+    if (!stripeClient || !stripeWebhookSecret) {
+      return res.status(503).json({
+        error: 'Stripe webhook secret is not configured',
+      });
+    }
+
     const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body);
     const sigHeader = req.headers['stripe-signature'] as string | undefined;
 
@@ -844,842 +1053,115 @@ async function startServer() {
       return res.status(400).json({ error: 'Missing stripe-signature header' });
     }
 
-    let eventType: string;
-    let sessionId: string | undefined;
-    let paymentIntentId: string;
-    let failureMessage = 'Карта отклонена банком-эмитентом.';
-
+    let event: Stripe.Event;
     try {
-      if (stripeClient && process.env.STRIPE_WEBHOOK_SECRET) {
-        const event = stripeClient.webhooks.constructEvent(
-          rawBody,
-          sigHeader,
-          process.env.STRIPE_WEBHOOK_SECRET
-        );
-        eventType = event.type;
-        const intent = event.data.object as Stripe.PaymentIntent;
-        sessionId = intent.metadata?.sessionId;
-        paymentIntentId = intent.id;
-      } else {
-        const parts = Object.fromEntries(
-          sigHeader.split(',').map((kv) => kv.split('='))
-        );
-        const expected = computeStripeSandboxSignature(rawBody, parts.t || '');
-        if (!parts.v1 || parts.v1 !== expected) {
-          return res.status(400).json({ error: 'Invalid Stripe webhook HMAC signature' });
-        }
-        eventType = req.body.type;
-        sessionId = req.body.data?.object?.metadata?.sessionId;
-        paymentIntentId = req.body.data?.object?.id;
-        if (req.body.data?.object?.last_payment_error?.message) {
-          failureMessage = req.body.data.object.last_payment_error.message;
-        }
-      }
+      event = stripeClient.webhooks.constructEvent(rawBody, sigHeader, stripeWebhookSecret);
     } catch (err) {
       return res.status(400).json({
         error: `Stripe signature verification failed: ${err instanceof Error ? err.message : 'unknown'}`,
       });
     }
 
-    if (!sessionId) {
-      return res.status(400).json({ error: 'Missing sessionId in PaymentIntent metadata' });
-    }
-
-    const session = pendingSessions.get(sessionId);
-    if (!session) {
-      const existing = readConfirmedOrders().find((o) => o.sessionId === sessionId);
-      if (existing) {
-        return res.json({ received: true, idempotent: true, order: existing });
+    if (
+      event.type === 'checkout.session.completed' ||
+      event.type === 'checkout.session.async_payment_succeeded'
+    ) {
+      const cs = event.data.object as Stripe.Checkout.Session;
+      if (cs.payment_status !== 'paid') {
+        return res.json({ received: true, ignored: true });
       }
-      return res.status(404).json({ error: 'Pending session not found or expired' });
-    }
 
-    if (eventType === 'payment_intent.succeeded') {
+      const sessionId =
+        cs.metadata?.sessionId ||
+        (typeof cs.client_reference_id === 'string' ? cs.client_reference_id : '');
+      const paymentIntentId =
+        typeof cs.payment_intent === 'string'
+          ? cs.payment_intent
+          : cs.payment_intent?.id || cs.id;
+
+      if (!sessionId) {
+        return res.json({ received: true, ignored: true });
+      }
+
+      const existing = readConfirmedOrders().find(
+        (o) => o.sessionId === sessionId || o.providerTransactionId === paymentIntentId
+      );
+      if (existing) {
+        return res.json({ received: true, idempotent: true });
+      }
+
+      const session = pendingSessions.get(sessionId);
+      if (!session) {
+        return res.json({ received: true, missingPendingSession: true });
+      }
+
+      if (cs.amount_total !== null && cs.amount_total !== session.amountUsdCents) {
+        recordRejectedAttempt(
+          session,
+          'declined',
+          `Webhook amount mismatch (${cs.amount_total} vs ${session.amountUsdCents})`
+        );
+        return res.status(400).json({ error: 'Amount mismatch' });
+      }
+
       session.protocolTrace.push({
-        step: 'Stripe Webhook Verified',
+        step: `Stripe Webhook Verified (${event.type})`,
         endpoint: 'POST /api/webhooks/stripe',
         status: 'verified',
-        detail: `Событие payment_intent.succeeded (${paymentIntentId}), подпись Stripe-Signature (HMAC-SHA256) валидна.`,
+        detail: `Подпись Stripe-Signature (HMAC-SHA256) валидна. Checkout Session ${cs.id} оплачена.`,
         timestamp: nowIso(),
       });
-      const order = persistVerifiedOrder({
+
+      persistVerifiedOrder({
         session,
         providerTransactionId: paymentIntentId,
-        verificationMethod: 'Stripe Webhook HMAC-SHA256 (payment_intent.succeeded)',
+        verificationMethod: `Stripe Webhook HMAC-SHA256 (${event.type})`,
       });
-      return res.json({ received: true, saved: true, order });
+
+      return res.json({ received: true, saved: true });
     }
 
-    if (eventType === 'payment_intent.payment_failed' || eventType === 'payment_intent.canceled') {
-      const trace: PaymentProtocolStep[] = [
-        ...session.protocolTrace,
-        {
-          step: `Stripe Event: ${eventType}`,
-          endpoint: 'POST /api/webhooks/stripe',
-          status: 'rejected',
-          detail: `${failureMessage} Сессия удалена, заказ в БД НЕ сохранён.`,
-          timestamp: nowIso(),
-        },
-      ];
-      recordRejectedAttempt(
-        session,
-        eventType === 'payment_intent.canceled' ? 'cancelled' : 'declined',
-        failureMessage
-      );
-      pendingSessions.delete(sessionId);
-      return res.json({
-        received: true,
-        saved: false,
-        reason: failureMessage,
-        protocolTrace: trace,
-      });
+    if (
+      event.type === 'checkout.session.expired' ||
+      event.type === 'checkout.session.async_payment_failed'
+    ) {
+      const cs = event.data.object as Stripe.Checkout.Session;
+      const sessionId =
+        cs.metadata?.sessionId ||
+        (typeof cs.client_reference_id === 'string' ? cs.client_reference_id : '');
+      const session = sessionId ? pendingSessions.get(sessionId) : undefined;
+      if (session) {
+        recordRejectedAttempt(
+          session,
+          event.type === 'checkout.session.expired' ? 'cancelled' : 'declined',
+          `Stripe ${event.type}: заказ не сохранён.`
+        );
+        deletePendingSession(sessionId);
+      }
+      return res.json({ received: true, saved: false });
+    }
+
+    if (event.type === 'payment_intent.payment_failed') {
+      const intent = event.data.object as Stripe.PaymentIntent;
+      const sessionId = intent.metadata?.sessionId;
+      const session = sessionId ? pendingSessions.get(sessionId) : undefined;
+      if (session) {
+        recordRejectedAttempt(
+          session,
+          'declined',
+          intent.last_payment_error?.message || 'Карта отклонена Stripe.'
+        );
+        deletePendingSession(sessionId);
+      }
+      return res.json({ received: true, saved: false });
     }
 
     return res.json({ received: true, ignored: true });
   });
 
-  // 4. Payme Merchant API JSON-RPC 2.0 Handler (persists order ONLY on PerformTransaction)
-  app.post('/api/webhooks/payme', (req: Request, res: Response) => {
-    const authHeader = req.headers.authorization || '';
-    const expectedAuth =
-      'Basic ' + Buffer.from(`Paycom:${SANDBOX_PAYME_KEY}`).toString('base64');
-
-    if (authHeader !== expectedAuth) {
-      return res.json({
-        jsonrpc: '2.0',
-        id: req.body?.id ?? null,
-        error: { code: -32504, message: { ru: 'Недостаточно привилегий (Basic Auth)' } },
-      });
-    }
-
-    const { id, method, params } = req.body as {
-      id: number;
-      method: string;
-      params: Record<string, unknown>;
-    };
-
-    const account = params?.account as { session_id?: string } | undefined;
-    const txId = String(params?.id || '');
-
-    if (method === 'CheckPerformTransaction') {
-      const sessionId = account?.session_id;
-      const amount = Number(params?.amount);
-      const session = sessionId ? pendingSessions.get(sessionId) : undefined;
-      if (!session) {
-        return res.json({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -31050, message: { ru: 'Сессия оплаты не найдена' } },
-        });
-      }
-      if (amount !== session.amountTiyin) {
-        return res.json({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -31001, message: { ru: 'Неверная сумма в тийинах' } },
-        });
-      }
-      session.protocolTrace.push({
-        step: 'Payme CheckPerformTransaction',
-        endpoint: 'POST /api/webhooks/payme',
-        status: 'verified',
-        detail: `Basic Auth OK. Сумма ${amount} тийин (${session.amountUzs} UZS) подтверждена.`,
-        timestamp: nowIso(),
-      });
-      return res.json({ jsonrpc: '2.0', id, result: { allow: true } });
-    }
-
-    if (method === 'CreateTransaction') {
-      const sessionId = account?.session_id;
-      const session = sessionId ? pendingSessions.get(sessionId) : undefined;
-      if (!session) {
-        return res.json({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -31050, message: { ru: 'Сессия оплаты не найдена' } },
-        });
-      }
-      const createTime = Date.now();
-      session.paymeTx = { id: txId, state: 1, createTime };
-      session.protocolTrace.push({
-        step: 'Payme CreateTransaction',
-        endpoint: 'POST /api/webhooks/payme',
-        status: 'info',
-        detail: `Транзакция ${txId} создана в статусе state=1 (ожидание списания). Заказ ещё не сохранён.`,
-        timestamp: nowIso(),
-      });
-      return res.json({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          create_time: createTime,
-          transaction: txId,
-          state: 1,
-        },
-      });
-    }
-
-    if (method === 'PerformTransaction') {
-      const session = Array.from(pendingSessions.values()).find(
-        (s) => s.paymeTx?.id === txId
-      );
-      if (!session) {
-        const existing = readConfirmedOrders().find(
-          (o) => o.providerTransactionId === txId
-        );
-        if (existing) {
-          return res.json({
-            jsonrpc: '2.0',
-            id,
-            result: { transaction: txId, perform_time: Date.now(), state: 2, order: existing },
-          });
-        }
-        return res.json({
-          jsonrpc: '2.0',
-          id,
-          error: { code: -31003, message: { ru: 'Транзакция не найдена' } },
-        });
-      }
-      session.protocolTrace.push({
-        step: 'Payme PerformTransaction',
-        endpoint: 'POST /api/webhooks/payme',
-        status: 'verified',
-        detail: `Списание по транзакции ${txId} завершено (state=2). Инициировано сохранение заказа.`,
-        timestamp: nowIso(),
-      });
-      const order = persistVerifiedOrder({
-        session,
-        providerTransactionId: txId,
-        verificationMethod: 'Payme Merchant API JSON-RPC 2.0 (PerformTransaction state=2)',
-      });
-      return res.json({
-        jsonrpc: '2.0',
-        id,
-        result: {
-          transaction: txId,
-          perform_time: Date.now(),
-          state: 2,
-          order,
-        },
-      });
-    }
-
-    if (method === 'CancelTransaction') {
-      const session = Array.from(pendingSessions.values()).find(
-        (s) => s.paymeTx?.id === txId || s.sessionId === account?.session_id
-      );
-      const trace: PaymentProtocolStep[] = session
-        ? [
-            ...session.protocolTrace,
-            {
-              step: 'Payme CancelTransaction',
-              endpoint: 'POST /api/webhooks/payme',
-              status: 'rejected',
-              detail: 'Оплата отменена или отклонена в Payme (state=-1). Заказ в БД НЕ создан.',
-              timestamp: nowIso(),
-            },
-          ]
-        : [];
-      if (session) {
-        recordRejectedAttempt(
-          session,
-          'declined',
-          'Payme CancelTransaction (state=-1): заказ не сохранён.'
-        );
-        pendingSessions.delete(session.sessionId);
-      }
-      return res.json({
-        jsonrpc: '2.0',
-        id,
-        result: { transaction: txId, cancel_time: Date.now(), state: -1, protocolTrace: trace },
-      });
-    }
-
-    return res.json({
-      jsonrpc: '2.0',
-      id,
-      error: { code: -32601, message: { ru: `Неизвестный метод ${method}` } },
-    });
-  });
-
-  // 5. Click Shop API Handler (Prepare action=0 -> Complete action=1)
-  app.post('/api/webhooks/click', (req: Request, res: Response) => {
-    const {
-      click_trans_id,
-      service_id,
-      merchant_trans_id,
-      merchant_prepare_id,
-      amount,
-      action,
-      error,
-      sign_time,
-      sign_string,
-    } = req.body as Record<string, string | number | undefined>;
-
-    const expectedSign = computeClickSign({
-      clickTransId: String(click_trans_id || ''),
-      serviceId: String(service_id || ''),
-      merchantTransId: String(merchant_trans_id || ''),
-      merchantPrepareId:
-        merchant_prepare_id !== undefined ? String(merchant_prepare_id) : undefined,
-      amount: String(amount || ''),
-      action: String(action ?? ''),
-      signTime: String(sign_time || ''),
-    });
-
-    if (sign_string !== expectedSign) {
-      return res.json({ error: -1, error_note: 'SIGN CHECK FAILED!' });
-    }
-
-    const sessionId = String(merchant_trans_id || '');
-    const session = pendingSessions.get(sessionId);
-
-    if (!session) {
-      const existing = readConfirmedOrders().find((o) => o.sessionId === sessionId);
-      if (existing) {
-        return res.json({
-          click_trans_id,
-          merchant_trans_id,
-          merchant_confirm_id: existing.orderNumber,
-          error: -4,
-          error_note: 'Already paid',
-          order: existing,
-        });
-      }
-      return res.json({ error: -5, error_note: 'Session does not exist' });
-    }
-
-    if (Number(amount) !== session.amountUzs) {
-      return res.json({ error: -2, error_note: 'Incorrect parameter amount' });
-    }
-
-    if (String(action) === '0') {
-      const prepareId = Math.floor(100000 + Math.random() * 900000);
-      session.clickPrepareId = prepareId;
-      session.protocolTrace.push({
-        step: 'Click Prepare (action=0)',
-        endpoint: 'POST /api/webhooks/click',
-        status: 'verified',
-        detail: `MD5 sign_string валиден. Подготовлен merchant_prepare_id=${prepareId}. Заказ ещё не сохранён.`,
-        timestamp: nowIso(),
-      });
-      return res.json({
-        click_trans_id,
-        merchant_trans_id,
-        merchant_prepare_id: prepareId,
-        error: 0,
-        error_note: 'Success',
-      });
-    }
-
-    if (String(action) === '1') {
-      if (Number(error) < 0) {
-        const trace: PaymentProtocolStep[] = [
-          ...session.protocolTrace,
-          {
-            step: `Click Complete Failed (error=${error})`,
-            endpoint: 'POST /api/webhooks/click',
-            status: 'rejected',
-            detail: 'Click вернул отрицательный код ошибки при списании. Заказ в БД НЕ создан.',
-            timestamp: nowIso(),
-          },
-        ];
-        recordRejectedAttempt(
-          session,
-          'declined',
-          `Click Complete error=${error}: заказ не сохранён.`
-        );
-        pendingSessions.delete(sessionId);
-        return res.json({
-          click_trans_id,
-          merchant_trans_id,
-          error: -9,
-          error_note: 'Transaction cancelled',
-          protocolTrace: trace,
-        });
-      }
-
-      session.protocolTrace.push({
-        step: 'Click Complete (action=1)',
-        endpoint: 'POST /api/webhooks/click',
-        status: 'verified',
-        detail: `MD5 sign_string валиден, error=0. Транзакция ${click_trans_id} подтверждена.`,
-        timestamp: nowIso(),
-      });
-
-      const order = persistVerifiedOrder({
-        session,
-        providerTransactionId: `click_${click_trans_id}`,
-        verificationMethod: 'Click Shop API Prepare + Complete (MD5 sign_string)',
-      });
-
-      return res.json({
-        click_trans_id,
-        merchant_trans_id,
-        merchant_confirm_id: order.orderNumber,
-        error: 0,
-        error_note: 'Success',
-        order,
-      });
-    }
-
-    return res.json({ error: -3, error_note: 'Action not found' });
-  });
-
-  // 6. Multicard Invoice Callback Handler (HMAC-SHA256 verification)
-  app.post('/api/webhooks/multicard', (req: Request, res: Response) => {
-    const { store_id, invoice_id, session_id, amount_tiyin, status, sign, payment_id } =
-      req.body as {
-        store_id: string;
-        invoice_id: string;
-        session_id: string;
-        amount_tiyin: number;
-        status: 'paid' | 'failed' | 'cancelled';
-        sign: string;
-        payment_id: string;
-      };
-
-    const expectedSign = computeMulticardSign({
-      storeId: String(store_id || ''),
-      invoiceId: String(invoice_id || ''),
-      amountTiyin: Number(amount_tiyin),
-    });
-
-    if (sign !== expectedSign) {
-      return res.status(401).json({ error: 'Invalid Multicard HMAC signature' });
-    }
-
-    const session = pendingSessions.get(session_id);
-    if (!session) {
-      const existing = readConfirmedOrders().find((o) => o.sessionId === session_id);
-      if (existing) {
-        return res.json({ ok: true, idempotent: true, order: existing });
-      }
-      return res.status(404).json({ error: 'Pending session not found' });
-    }
-
-    if (status === 'paid' && Number(amount_tiyin) === session.amountTiyin) {
-      session.protocolTrace.push({
-        step: 'Multicard Paid Callback Verified',
-        endpoint: 'POST /api/webhooks/multicard',
-        status: 'verified',
-        detail: `Подпись HMAC-SHA256 валидна. Счёт ${invoice_id} оплачен (${session.amountUzs} UZS).`,
-        timestamp: nowIso(),
-      });
-
-      const order = persistVerifiedOrder({
-        session,
-        providerTransactionId: payment_id || invoice_id,
-        verificationMethod: 'Multicard Invoice Callback (HMAC-SHA256)',
-      });
-      return res.json({ ok: true, saved: true, order });
-    }
-
-    const trace: PaymentProtocolStep[] = [
-      ...session.protocolTrace,
-      {
-        step: `Multicard Callback: ${status}`,
-        endpoint: 'POST /api/webhooks/multicard',
-        status: 'rejected',
-        detail: 'Оплата счёта Multicard отклонена или отменена. Заказ в БД НЕ создан.',
-        timestamp: nowIso(),
-      },
-    ];
-    recordRejectedAttempt(
-      session,
-      status === 'cancelled' ? 'cancelled' : 'declined',
-      `Multicard callback status=${status}: заказ не сохранён.`
-    );
-    pendingSessions.delete(session_id);
-    return res.json({
-      ok: true,
-      saved: false,
-      reason: 'Списание через Multicard отклонено банком или отменено клиентом.',
-      protocolTrace: trace,
-    });
-  });
-
-  // 7. Interactive Sandbox Executor: triggers the REAL server webhook handlers above
-  //    with valid cryptographic signatures so the user can test both success & decline.
-  app.post('/api/payments/sandbox/execute', async (req: Request, res: Response) => {
-    try {
-      const { sessionId, outcome } = req.body as {
-        sessionId?: string;
-        outcome?: 'success' | 'declined' | 'cancelled';
-      };
-
-      if (!sessionId || !outcome) {
-        return res.status(400).json({ error: 'Не передан sessionId или outcome.' });
-      }
-
-      const session = pendingSessions.get(sessionId);
-      if (!session) {
-        return res
-          .status(404)
-          .json({ error: 'Платёжная сессия не найдена или уже завершена.' });
-      }
-
-      const baseUrl = `http://127.0.0.1:${PORT}`;
-
-      if (session.provider === 'stripe') {
-        const piId =
-          session.gatewayData.stripePaymentIntentId ||
-          `pi_${crypto.randomBytes(8).toString('hex')}`;
-
-        // When a real Stripe Test secret key (sk_test_...) is configured via process.env,
-        // confirm or cancel the real PaymentIntent against Stripe API so the transaction
-        // appears directly in the user's Stripe Dashboard (/test/payments).
-        if (stripeClient && session.mode === 'live') {
-          if (!isStripeTestKey) {
-            return res.status(403).json({
-              saved: false,
-              reason:
-                'Боевой ключ Stripe (sk_live_) требует подтверждения реальным клиентским платежом и подписанным webhook.',
-            });
-          }
-
-          if (outcome === 'cancelled') {
-            try {
-              await stripeClient.paymentIntents.cancel(piId);
-            } catch {
-              // ignore if already canceled in Stripe
-            }
-            const failureMessage = 'Клиент отменил оплату на платёжной форме Stripe.';
-            const trace: PaymentProtocolStep[] = [
-              ...session.protocolTrace,
-              {
-                step: 'Stripe API: paymentIntents.cancel',
-                endpoint: 'POST https://api.stripe.com/v1/payment_intents/:id/cancel',
-                status: 'rejected',
-                detail: `${failureMessage} Сессия удалена, заказ в БД НЕ сохранён.`,
-                timestamp: nowIso(),
-              },
-            ];
-            recordRejectedAttempt(session, 'cancelled', failureMessage);
-            pendingSessions.delete(sessionId);
-            return res.json({
-              received: true,
-              saved: false,
-              reason: failureMessage,
-              protocolTrace: trace,
-            });
-          }
-
-          const paymentMethod =
-            outcome === 'declined' ? 'pm_card_chargeDeclined' : 'pm_card_visa';
-
-          try {
-            const confirmed = await stripeClient.paymentIntents.confirm(piId, {
-              payment_method: paymentMethod,
-            });
-
-            if (confirmed.status === 'succeeded') {
-              session.protocolTrace.push({
-                step: 'Stripe API Confirmed (Succeeded)',
-                endpoint: 'POST https://api.stripe.com/v1/payment_intents/:id/confirm',
-                status: 'verified',
-                detail: `Реальная транзакция ${confirmed.id} подтверждена Stripe Test API (${(confirmed.amount / 100).toFixed(2)} USD) и доступна в Stripe Dashboard.`,
-                timestamp: nowIso(),
-              });
-              const order = persistVerifiedOrder({
-                session,
-                providerTransactionId: confirmed.id,
-                verificationMethod: 'Stripe API Verified (PaymentIntent succeeded)',
-              });
-              return res.json({
-                received: true,
-                saved: true,
-                order,
-                subscription: readSubscriptionState(),
-              });
-            }
-
-            const failureMessage = `Stripe вернул статус платежа: ${confirmed.status}.`;
-            const trace: PaymentProtocolStep[] = [
-              ...session.protocolTrace,
-              {
-                step: `Stripe API Status: ${confirmed.status}`,
-                endpoint: 'POST https://api.stripe.com/v1/payment_intents/:id/confirm',
-                status: 'rejected',
-                detail: `${failureMessage} Заказ в БД НЕ сохранён.`,
-                timestamp: nowIso(),
-              },
-            ];
-            recordRejectedAttempt(session, 'declined', failureMessage);
-            pendingSessions.delete(sessionId);
-            return res.json({
-              received: true,
-              saved: false,
-              reason: failureMessage,
-              protocolTrace: trace,
-            });
-          } catch (stripeErr) {
-            const errMsg =
-              stripeErr instanceof Error
-                ? stripeErr.message
-                : 'Карта отклонена Stripe API.';
-            const trace: PaymentProtocolStep[] = [
-              ...session.protocolTrace,
-              {
-                step: 'Stripe API Declined',
-                endpoint: 'POST https://api.stripe.com/v1/payment_intents/:id/confirm',
-                status: 'rejected',
-                detail: `${errMsg} Сессия удалена, заказ в БД НЕ сохранён.`,
-                timestamp: nowIso(),
-              },
-            ];
-            recordRejectedAttempt(session, 'declined', errMsg);
-            pendingSessions.delete(sessionId);
-            return res.json({
-              received: true,
-              saved: false,
-              reason: errMsg,
-              protocolTrace: trace,
-            });
-          }
-        }
-
-        const eventBody = JSON.stringify({
-          id: `evt_${crypto.randomBytes(8).toString('hex')}`,
-          type:
-            outcome === 'success'
-              ? 'payment_intent.succeeded'
-              : outcome === 'cancelled'
-                ? 'payment_intent.canceled'
-                : 'payment_intent.payment_failed',
-          data: {
-            object: {
-              id: piId,
-              amount: session.amountUsdCents,
-              currency: 'usd',
-              metadata: { sessionId: session.sessionId },
-              last_payment_error:
-                outcome === 'declined'
-                  ? { message: 'Карта отклонена (недостаточно средств / 3DS не пройден).' }
-                  : outcome === 'cancelled'
-                    ? { message: 'Клиент отменил оплату на платёжной форме Stripe.' }
-                    : undefined,
-            },
-          },
-        });
-        const ts = String(Math.floor(Date.now() / 1000));
-        const v1 = computeStripeSandboxSignature(eventBody, ts);
-
-        const whRes = await fetch(`${baseUrl}/api/webhooks/stripe`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'stripe-signature': `t=${ts},v1=${v1}`,
-          },
-          body: eventBody,
-        });
-        const data = await whRes.json();
-        return res.json(
-          data.saved
-            ? { ...data, subscription: readSubscriptionState() }
-            : data
-        );
-      }
-
-      if (session.provider === 'payme') {
-        const authHeader =
-          'Basic ' + Buffer.from(`Paycom:${SANDBOX_PAYME_KEY}`).toString('base64');
-        const paymeTxId = `payme_${crypto.randomBytes(6).toString('hex')}`;
-
-        // Step 1: CheckPerformTransaction
-        const checkRes = await fetch(`${baseUrl}/api/webhooks/payme`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'CheckPerformTransaction',
-            params: {
-              amount: session.amountTiyin,
-              account: { session_id: session.sessionId },
-            },
-          }),
-        });
-        const checkData = await checkRes.json();
-        if (checkData.error) {
-          return res.status(400).json({ saved: false, reason: checkData.error.message?.ru });
-        }
-
-        // Step 2: CreateTransaction
-        await fetch(`${baseUrl}/api/webhooks/payme`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 2,
-            method: 'CreateTransaction',
-            params: {
-              id: paymeTxId,
-              time: Date.now(),
-              amount: session.amountTiyin,
-              account: { session_id: session.sessionId },
-            },
-          }),
-        });
-
-        // Step 3: PerformTransaction OR CancelTransaction
-        if (outcome === 'success') {
-          const perfRes = await fetch(`${baseUrl}/api/webhooks/payme`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 3,
-              method: 'PerformTransaction',
-              params: { id: paymeTxId },
-            }),
-          });
-          const perfData = await perfRes.json();
-          return res.json({
-            saved: true,
-            order: perfData.result?.order,
-            subscription: readSubscriptionState(),
-          });
-        } else {
-          const cancelRes = await fetch(`${baseUrl}/api/webhooks/payme`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: authHeader },
-            body: JSON.stringify({
-              jsonrpc: '2.0',
-              id: 3,
-              method: 'CancelTransaction',
-              params: { id: paymeTxId, reason: 5 },
-            }),
-          });
-          const cancelData = await cancelRes.json();
-          return res.json({
-            saved: false,
-            reason:
-              outcome === 'cancelled'
-                ? 'Платёж отменён пользователем в Payme.'
-                : 'Payme отклонил списание по карте Uzcard/Humo (неверный SMS-код или лимит).',
-            protocolTrace: cancelData.result?.protocolTrace || [],
-          });
-        }
-      }
-
-      if (session.provider === 'click') {
-        const clickTransId = String(Math.floor(10000000 + Math.random() * 89999999));
-        const signTime = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-        // Step 1: Prepare (action = 0)
-        const prepSign = computeClickSign({
-          clickTransId,
-          serviceId: SANDBOX_CLICK_SERVICE_ID,
-          merchantTransId: session.sessionId,
-          amount: String(session.amountUzs),
-          action: '0',
-          signTime,
-        });
-        const prepRes = await fetch(`${baseUrl}/api/webhooks/click`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            click_trans_id: clickTransId,
-            service_id: SANDBOX_CLICK_SERVICE_ID,
-            merchant_trans_id: session.sessionId,
-            amount: session.amountUzs,
-            action: 0,
-            error: 0,
-            sign_time: signTime,
-            sign_string: prepSign,
-          }),
-        });
-        const prepData = await prepRes.json();
-
-        // Step 2: Complete (action = 1)
-        const merchantPrepareId = String(prepData.merchant_prepare_id);
-        const compSign = computeClickSign({
-          clickTransId,
-          serviceId: SANDBOX_CLICK_SERVICE_ID,
-          merchantTransId: session.sessionId,
-          merchantPrepareId,
-          amount: String(session.amountUzs),
-          action: '1',
-          signTime,
-        });
-        const compRes = await fetch(`${baseUrl}/api/webhooks/click`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            click_trans_id: clickTransId,
-            service_id: SANDBOX_CLICK_SERVICE_ID,
-            merchant_trans_id: session.sessionId,
-            merchant_prepare_id: merchantPrepareId,
-            amount: session.amountUzs,
-            action: 1,
-            error: outcome === 'success' ? 0 : -5017,
-            sign_time: signTime,
-            sign_string: compSign,
-          }),
-        });
-        const compData = await compRes.json();
-
-        if (outcome === 'success' && compData.order) {
-          return res.json({
-            saved: true,
-            order: compData.order,
-            subscription: readSubscriptionState(),
-          });
-        }
-        return res.json({
-          saved: false,
-          reason:
-            outcome === 'cancelled'
-              ? 'Оплата отменена клиентом в Click.'
-              : 'Click вернул ошибку списания (error=-5017, недостаточно средств).',
-          protocolTrace: compData.protocolTrace || [],
-        });
-      }
-
-      if (session.provider === 'multicard') {
-        const invoiceId =
-          session.gatewayData.multicardInvoiceId ||
-          `mc_inv_${crypto.randomBytes(6).toString('hex')}`;
-        const sign = computeMulticardSign({
-          storeId: SANDBOX_MULTICARD_STORE_ID,
-          invoiceId,
-          amountTiyin: session.amountTiyin,
-        });
-
-        const mcRes = await fetch(`${baseUrl}/api/webhooks/multicard`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            store_id: SANDBOX_MULTICARD_STORE_ID,
-            invoice_id: invoiceId,
-            session_id: session.sessionId,
-            amount_tiyin: session.amountTiyin,
-            status: outcome === 'success' ? 'paid' : outcome === 'cancelled' ? 'cancelled' : 'failed',
-            payment_id: `mc_pay_${crypto.randomBytes(6).toString('hex')}`,
-            sign,
-          }),
-        });
-        const mcData = await mcRes.json();
-        return res.json(
-          mcData.saved
-            ? { ...mcData, subscription: readSubscriptionState() }
-            : mcData
-        );
-      }
-
-      return res.status(400).json({ error: 'Неподдерживаемый провайдер' });
-    } catch (err) {
-      console.error('Sandbox payment execution error:', err);
-      return res.status(500).json({
-        error: 'Ошибка при обработке платежа на сервере.',
-      });
-    }
-  });
-
-  // 8. Fetch ONLY confirmed paid orders (+ live catalog stock map)
+  // 6. Fetch ONLY confirmed paid orders (without internal audit trace) + live catalog stock map
   app.get('/api/orders', (_req: Request, res: Response) => {
-    const orders = readConfirmedOrders();
+    const orders = readConfirmedOrders().map(sanitizeOrderForCustomer);
     res.json({
       orders,
       pendingUnpaidCount: pendingSessions.size,
@@ -1827,30 +1309,7 @@ async function startServer() {
         rejectedAttemptsCount: rejectedEvents.length,
       },
       providers: {
-        stripe: {
-          mode: stripeClient ? 'live' : 'sandbox',
-          currency: 'USD',
-          webhookEndpoint: '/api/webhooks/stripe',
-          protocol: 'PaymentIntents + HMAC-SHA256 Webhook',
-        },
-        payme: {
-          mode: process.env.PAYME_SECRET_KEY ? 'live' : 'sandbox',
-          currency: 'UZS',
-          webhookEndpoint: '/api/webhooks/payme',
-          protocol: 'Merchant API JSON-RPC 2.0 (CheckPerform → Create → Perform)',
-        },
-        click: {
-          mode: process.env.CLICK_SECRET_KEY ? 'live' : 'sandbox',
-          currency: 'UZS',
-          webhookEndpoint: '/api/webhooks/click',
-          protocol: 'Shop API (Prepare action=0 → Complete action=1 + MD5 sign)',
-        },
-        multicard: {
-          mode: process.env.MULTICARD_SECRET ? 'live' : 'sandbox',
-          currency: 'UZS',
-          webhookEndpoint: '/api/webhooks/multicard',
-          protocol: 'Invoice API + HMAC-SHA256 Callback',
-        },
+        stripe: getStripeConfigSummary(),
       },
       rejectedEvents,
       catalogStock: catalogStockOverrides,
@@ -1896,12 +1355,18 @@ async function startServer() {
     }
   );
 
-  // 9. AI Support Agent (server-side @google/genai, gemini-4-hydrogen)
+  // 9. AI Support Agent (server-side @google/genai Interactions API, ultra-fast gemini-3.5-flash-lite)
   app.post('/api/support/chat', async (req: Request, res: Response) => {
-    const { messages, cartSummary, recentOrderNumbers } = req.body as {
+    const {
+      messages,
+      cartSummary,
+      recentOrderNumbers,
+      stream: wantsStream = false,
+    } = req.body as {
       messages?: SupportMessage[];
       cartSummary?: string;
       recentOrderNumbers?: string[];
+      stream?: boolean;
     };
 
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -1923,26 +1388,30 @@ async function startServer() {
           typeof m.text === 'string' &&
           m.text.trim().length > 0
       )
-      .slice(-12);
+      .slice(-10);
 
-    // Gemini multi-turn contents must start with a 'user' turn and alternate roles.
+    // Multi-turn interaction history must start with user_input and merge consecutive turns of the same role.
     const firstUserIdx = rawValid.findIndex((m) => m.role === 'user');
     const trimmedTurns = firstUserIdx >= 0 ? rawValid.slice(firstUserIdx) : [];
-    const sanitizedHistory: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }> = [];
+    const sanitizedTurns: Array<{
+      type: 'user_input' | 'model_output';
+      content: Array<{ type: 'text'; text: string }>;
+    }> = [];
 
     for (const msg of trimmedTurns) {
-      const last = sanitizedHistory[sanitizedHistory.length - 1];
-      if (last && last.role === msg.role) {
-        last.parts.push({ text: msg.text.trim() });
+      const turnType = msg.role === 'user' ? 'user_input' : 'model_output';
+      const last = sanitizedTurns[sanitizedTurns.length - 1];
+      if (last && last.type === turnType) {
+        last.content.push({ type: 'text', text: msg.text.trim() });
       } else {
-        sanitizedHistory.push({
-          role: msg.role,
-          parts: [{ text: msg.text.trim() }],
+        sanitizedTurns.push({
+          type: turnType,
+          content: [{ type: 'text', text: msg.text.trim() }],
         });
       }
     }
 
-    if (sanitizedHistory.length === 0) {
+    if (sanitizedTurns.length === 0) {
       return res.status(400).json({ error: 'Пустое сообщение.' });
     }
 
@@ -1953,35 +1422,80 @@ async function startServer() {
 
     const candidateModels: Array<{
       model: string;
-      thinkingLevel?: ThinkingLevel;
+      thinkingLevel: 'minimal' | 'low';
     }> = [
-      { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
-      { model: 'gemini-3.1-flash-lite' },
+      { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' },
+      { model: 'gemini-4-hydrogen', thinkingLevel: 'low' },
     ];
 
     let lastError: unknown = null;
+    let streamHeadersSent = false;
+
     for (const candidate of candidateModels) {
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const response = await ai.models.generateContent({
+          if (wantsStream) {
+            const eventStream = await ai.interactions.create({
+              model: candidate.model,
+              input: sanitizedTurns,
+              system_instruction: systemInstruction,
+              generation_config: { thinking_level: candidate.thinkingLevel },
+              stream: true,
+              store: false,
+            });
+
+            let receivedText = false;
+            for await (const event of eventStream) {
+              if (
+                event.event_type === 'step.delta' &&
+                event.delta.type === 'text' &&
+                event.delta.text
+              ) {
+                if (!streamHeadersSent) {
+                  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+                  res.setHeader('Cache-Control', 'no-cache, no-transform');
+                  res.setHeader('Connection', 'keep-alive');
+                  res.flushHeaders?.();
+                  streamHeadersSent = true;
+                }
+                receivedText = true;
+                res.write(`data: ${JSON.stringify({ delta: event.delta.text })}\n\n`);
+              }
+            }
+
+            if (!receivedText) {
+              throw new Error('Empty stream response from Gemini model');
+            }
+
+            res.write(`data: ${JSON.stringify({ done: true, model: candidate.model })}\n\n`);
+            res.end();
+            return;
+          }
+
+          const interaction = await ai.interactions.create({
             model: candidate.model,
-            contents: sanitizedHistory,
-            config: {
-              systemInstruction,
-              ...(candidate.thinkingLevel
-                ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } }
-                : {}),
-            },
+            input: sanitizedTurns,
+            system_instruction: systemInstruction,
+            generation_config: { thinking_level: candidate.thinkingLevel },
+            store: false,
           });
 
-          const replyText = response.text?.trim();
+          const replyText = interaction.output_text?.trim();
           if (!replyText) {
             throw new Error('Empty response from Gemini model');
           }
 
-          return res.json({ reply: replyText });
+          return res.json({ reply: replyText, model: candidate.model });
         } catch (err) {
           lastError = err;
+          if (streamHeadersSent) {
+            console.error('Gemini Support stream interrupted:', err);
+            res.write(
+              `data: ${JSON.stringify({ error: 'Соединение с AI прервалось. Нажмите «Повторить».' })}\n\n`
+            );
+            res.end();
+            return;
+          }
           const status = (err as { status?: number })?.status;
           const msg = err instanceof Error ? err.message : String(err);
           // On 503 UNAVAILABLE / overloaded, fail over immediately to the backup Gemini model
@@ -1992,7 +1506,7 @@ async function startServer() {
           if (status && status >= 400 && status < 500 && status !== 429) {
             break;
           }
-          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
         }
       }
       const status = (lastError as { status?: number })?.status;

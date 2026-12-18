@@ -5,12 +5,12 @@ import {
   CheckCircle2,
   AlertCircle,
   CreditCard,
-  ShieldCheck,
   ArrowLeft,
   Loader2,
-  Clock,
+  ExternalLink,
 } from 'lucide-react';
 import {
+  CATALOG,
   calculateCartTotals,
   formatUsd,
   formatUzs,
@@ -18,60 +18,32 @@ import {
   type CheckoutSessionPayload,
   type ConfirmedOrder,
   type CustomerDetails,
-  type PaymentProtocolStep,
-  type PaymentProvider,
   type SubscriptionPlan,
-  type SubscriptionState,
   type SubscriptionTier,
 } from '../shared/catalog';
+
+export type CheckoutExternalResult =
+  | { type: 'success'; order: ConfirmedOrder }
+  | { type: 'cancelled' }
+  | { type: 'error'; message: string };
 
 interface CheckoutModalProps {
   open: boolean;
   items: CartItem[];
   subscriptionPlan?: SubscriptionPlan | null;
   currentTier?: SubscriptionTier;
+  externalResult?: CheckoutExternalResult | null;
   onClose: () => void;
-  onOrderConfirmed: (order: ConfirmedOrder, subscription?: SubscriptionState) => void;
 }
 
-const PROVIDERS: Array<{
-  id: PaymentProvider;
-  name: string;
-  subtitle: string;
-  currency: 'USD' | 'UZS';
-  protocol: string;
-}> = [
-  {
-    id: 'stripe',
-    name: 'Stripe',
-    subtitle: 'Visa / Mastercard · Международные карты',
-    currency: 'USD',
-    protocol: 'PaymentIntent + HMAC Webhook',
-  },
-  {
-    id: 'payme',
-    name: 'Payme',
-    subtitle: 'Uzcard / Humo · Локальный шлюз',
-    currency: 'UZS',
-    protocol: 'Merchant API JSON-RPC 2.0',
-  },
-  {
-    id: 'click',
-    name: 'Click',
-    subtitle: 'Uzcard / Humo · Click Pass',
-    currency: 'UZS',
-    protocol: 'Shop API Prepare & Complete',
-  },
-  {
-    id: 'multicard',
-    name: 'Multicard',
-    subtitle: 'Uzcard / Humo · Счёт на оплату',
-    currency: 'UZS',
-    protocol: 'Invoice API + HMAC Callback',
-  },
-];
+interface StripeStatusInfo {
+  configured: boolean;
+  mode: 'live' | 'test' | 'unconfigured';
+  keyType: 'test' | 'live' | 'unconfigured';
+  webhookConfigured: boolean;
+}
 
-type CheckoutStep = 'details' | 'gateway' | 'success' | 'failed';
+type CheckoutStep = 'details' | 'redirect' | 'success' | 'cancelled' | 'error';
 
 const TIER_SHORT: Record<SubscriptionTier, string> = {
   free: 'Free',
@@ -79,26 +51,16 @@ const TIER_SHORT: Record<SubscriptionTier, string> = {
   vip: 'VIP',
 };
 
-// The server expires pending sessions after 15 minutes; warn the customer ahead of time.
-const SESSION_WARNING_THRESHOLD_MS = 2 * 60 * 1000;
-
-function formatSessionCountdown(remainingMs: number): string {
-  const totalSeconds = Math.max(0, Math.ceil(remainingMs / 1000));
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${seconds.toString().padStart(2, '0')}`;
-}
-
 export function CheckoutModal({
   open,
   items,
   subscriptionPlan = null,
   currentTier = 'free',
+  externalResult = null,
   onClose,
-  onOrderConfirmed,
 }: CheckoutModalProps) {
   const [step, setStep] = useState<CheckoutStep>('details');
-  const [provider, setProvider] = useState<PaymentProvider>('stripe');
+  const [stripeStatus, setStripeStatus] = useState<StripeStatusInfo | null>(null);
   const [customer, setCustomer] = useState<CustomerDetails>({
     fullName: '',
     phone: '+998 ',
@@ -106,30 +68,60 @@ export function CheckoutModal({
     address: '',
     comment: '',
   });
-  const [cardNumber, setCardNumber] = useState('4242 4242 4242 4242');
-  const [cardExpiry, setCardExpiry] = useState('12/28');
-  const [cardCvc, setCardCvc] = useState('424');
-  const [localCard, setLocalCard] = useState('8600 1204 8832 4190');
-  const [smsCode, setSmsCode] = useState('666666');
 
-  const [session, setSession] = useState<CheckoutSessionPayload | null>(null);
+  const [checkoutUrl, setCheckoutUrl] = useState<string>('');
   const [confirmedOrder, setConfirmedOrder] = useState<ConfirmedOrder | null>(null);
-  const [failureReason, setFailureReason] = useState<string>('');
-  const [failureTrace, setFailureTrace] = useState<PaymentProtocolStep[]>([]);
+  const [errorMessage, setErrorMessage] = useState<string>('');
   const [formError, setFormError] = useState<string>('');
   const [loading, setLoading] = useState(false);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
-    if (!open || step !== 'gateway' || !session) return;
-    setNowMs(Date.now());
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [open, step, session]);
+    if (!open) return;
+
+    if (externalResult) {
+      if (externalResult.type === 'success') {
+        setConfirmedOrder(externalResult.order);
+        setErrorMessage('');
+        setStep('success');
+      } else if (externalResult.type === 'cancelled') {
+        setConfirmedOrder(null);
+        setErrorMessage('');
+        setStep('cancelled');
+      } else {
+        setConfirmedOrder(null);
+        setErrorMessage(externalResult.message);
+        setStep('error');
+      }
+    } else {
+      setConfirmedOrder(null);
+      setErrorMessage('');
+      setFormError('');
+      setCheckoutUrl('');
+      setStep('details');
+    }
+  }, [open, externalResult]);
+
+  useEffect(() => {
+    if (!open || externalResult) return;
+    let active = true;
+    fetch('/api/payments/stripe/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: StripeStatusInfo | null) => {
+        if (active && json) {
+          setStripeStatus(json);
+        }
+      })
+      .catch(() => {
+        // ignore status check errors
+      });
+    return () => {
+      active = false;
+    };
+  }, [open, externalResult]);
 
   if (!open) return null;
 
-  const isSubscription = Boolean(subscriptionPlan);
+  const isSubscription = Boolean(subscriptionPlan || confirmedOrder?.subscriptionUpgrade);
   const totals = subscriptionPlan
     ? {
         subtotalUzs: subscriptionPlan.priceUzs,
@@ -142,25 +134,33 @@ export function CheckoutModal({
       }
     : calculateCartTotals(items);
 
-  const sessionExpiresAtMs = session ? Date.parse(session.expiresAt) : Number.NaN;
-  const hasSessionExpiry = Number.isFinite(sessionExpiresAtMs);
-  const sessionRemainingMs = hasSessionExpiry ? Math.max(0, sessionExpiresAtMs - nowMs) : 0;
-  const isSessionExpired = hasSessionExpiry && sessionRemainingMs <= 0;
-  const isSessionExpiringSoon =
-    hasSessionExpiry && !isSessionExpired && sessionRemainingMs <= SESSION_WARNING_THRESHOLD_MS;
-
   const resetAndClose = () => {
     setStep('details');
-    setSession(null);
+    setCheckoutUrl('');
     setConfirmedOrder(null);
-    setFailureReason('');
-    setFailureTrace([]);
+    setErrorMessage('');
     setFormError('');
     setLoading(false);
     onClose();
   };
 
-  const handleCreateSession = async (e: React.FormEvent) => {
+  const openOfficialStripeCheckout = (url: string) => {
+    setCheckoutUrl(url);
+    try {
+      if (window.self === window.top) {
+        window.location.assign(url);
+        return;
+      }
+      if (window.top) {
+        window.top.location.href = url;
+      }
+    } catch {
+      // Cross-origin iframe prevented top-level navigation; show direct Stripe link button below
+    }
+    setStep('redirect');
+  };
+
+  const handleStartStripeCheckout = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
 
@@ -176,75 +176,30 @@ export function CheckoutModal({
     setLoading(true);
     try {
       const payload = subscriptionPlan
-        ? { subscriptionPlanId: subscriptionPlan.id, customer, provider }
-        : { items, customer, provider };
+        ? { subscriptionPlanId: subscriptionPlan.id, customer, provider: 'stripe' }
+        : { items, customer, provider: 'stripe' };
 
       const res = await fetch('/api/payments/create-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setFormError(data.error || 'Не удалось создать сессию оплаты.');
+      const data = (await res.json()) as Partial<CheckoutSessionPayload> & { error?: string };
+
+      if (!res.ok || !data.checkoutUrl) {
+        setFormError(data.error || 'Не удалось открыть страницу оплаты Stripe.');
         return;
       }
-      setSession(data);
-      setStep('gateway');
+
+      openOfficialStripeCheckout(data.checkoutUrl);
     } catch {
-      setFormError('Сетевая ошибка при подключении к платёжному шлюзу.');
+      setFormError('Сетевая ошибка при подключении к Stripe. Попробуйте ещё раз.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleExecutePayment = async (outcome: 'success' | 'declined' | 'cancelled') => {
-    if (!session) return;
-    setLoading(true);
-    setFormError('');
-
-    // For Stripe card input, also detect declined test card number automatically
-    let effectiveOutcome = outcome;
-    if (
-      outcome === 'success' &&
-      session.provider === 'stripe' &&
-      cardNumber.replace(/\s+/g, '').endsWith('0002')
-    ) {
-      effectiveOutcome = 'declined';
-    }
-
-    try {
-      const res = await fetch('/api/payments/sandbox/execute', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          sessionId: session.sessionId,
-          outcome: effectiveOutcome,
-        }),
-      });
-      const data = await res.json();
-
-      if (data.saved && data.order) {
-        setConfirmedOrder(data.order);
-        onOrderConfirmed(data.order, data.subscription);
-        setStep('success');
-      } else {
-        setFailureReason(
-          data.reason ||
-            data.error ||
-            'Оплата не подтверждена платёжным провайдером.'
-        );
-        setFailureTrace(Array.isArray(data.protocolTrace) ? data.protocolTrace : []);
-        setStep('failed');
-      }
-    } catch {
-      setFailureReason('Ошибка сети при подтверждении платежа. Заказ не создан.');
-      setFailureTrace([]);
-      setStep('failed');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const stripeReady = stripeStatus === null || stripeStatus.configured;
 
   return (
     <div
@@ -268,35 +223,30 @@ export function CheckoutModal({
               {step === 'details' &&
                 (subscriptionPlan
                   ? `Переход на тариф ${subscriptionPlan.shortName} (${TIER_SHORT[currentTier]} → ${subscriptionPlan.shortName})`
-                  : 'Оформление и выбор оплаты')}
-              {step === 'gateway' &&
-                `Оплата через ${PROVIDERS.find((p) => p.id === provider)?.name}`}
+                  : 'Оформление заказа · Stripe')}
+              {step === 'redirect' && 'Переход на страницу оплаты Stripe'}
               {step === 'success' &&
                 (confirmedOrder?.subscriptionUpgrade
                   ? `Тариф обновлён: ${TIER_SHORT[confirmedOrder.subscriptionUpgrade.fromTier || 'free']} → ${TIER_SHORT[confirmedOrder.subscriptionUpgrade.toTier]}`
-                  : 'Оплата подтверждена · Заказ сохранён')}
-              {step === 'failed' &&
-                (isSubscription
-                  ? 'Оплата не прошла · Тариф не изменён'
-                  : 'Оплата не прошла · Заказ не создан')}
+                  : 'Оплата прошла успешно')}
+              {step === 'cancelled' && 'Оплата отменена'}
+              {step === 'error' && 'Оплата не завершена'}
             </h2>
             <p className="text-xs text-[#5A5E66] dark:text-[#94A3B8] mt-0.5 tabular-nums">
               {step === 'details' &&
                 (subscriptionPlan
-                  ? `${subscriptionPlan.name} · ${formatUzs(totals.totalUzs)} (${formatUsd(totals.totalUsd)})`
-                  : `Сумма: ${formatUzs(totals.totalUzs)} (${formatUsd(totals.totalUsd)})`)}
-              {step === 'gateway' &&
-                session &&
-                (isSubscription
-                  ? `Сессия ${session.sessionId} · Тариф изменится только после подтверждения оплаты`
-                  : `Сессия ${session.sessionId} · Заказ ещё не записан в БД`)}
+                  ? `${subscriptionPlan.name} · ${formatUsd(totals.totalUsd)} (${formatUzs(totals.totalUzs)})`
+                  : `К оплате: ${formatUsd(totals.totalUsd)} (${formatUzs(totals.totalUzs)})`)}
+              {step === 'redirect' &&
+                `Сумма к оплате: ${formatUsd(totals.totalUsd)} (${formatUzs(totals.totalUzs)})`}
               {step === 'success' &&
                 confirmedOrder &&
-                `Заказ ${confirmedOrder.orderNumber} подтверждён сервером`}
-              {step === 'failed' &&
+                `Заказ ${confirmedOrder.orderNumber} успешно оплачен`}
+              {step === 'cancelled' &&
                 (isSubscription
-                  ? `Платёж отклонён, ваш текущий тариф ${TIER_SHORT[currentTier]} остался прежним`
-                  : 'Платёжная сессия закрыта, товары остались в вашей корзине')}
+                  ? `Текущий тариф ${TIER_SHORT[currentTier]} не изменён`
+                  : 'Заказ не оформлен, товары сохранены в корзине')}
+              {step === 'error' && 'Попробуйте повторить оплату позже'}
             </p>
           </div>
           <button
@@ -309,15 +259,14 @@ export function CheckoutModal({
           </button>
         </div>
 
-        {/* STEP 1: Customer Form + Provider Choice */}
+        {/* STEP 1: Customer Details -> Official Stripe Hosted Checkout */}
         {step === 'details' && (
-          <form onSubmit={handleCreateSession} className="p-6 space-y-6">
-            {subscriptionPlan && (
+          <form onSubmit={handleStartStripeCheckout} className="p-6 space-y-6">
+            {subscriptionPlan ? (
               <div className="p-4 rounded-lg bg-[#F7F7F5] dark:bg-[#0B1120] border border-black/[0.08] dark:border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <div className="text-xs font-semibold text-[#1D4ED8] dark:text-[#60A5FA]">
-                    Переход подписки: {TIER_SHORT[currentTier]} →{' '}
-                    {subscriptionPlan.shortName}
+                    Переход подписки: {TIER_SHORT[currentTier]} → {subscriptionPlan.shortName}
                   </div>
                   <div className="text-sm font-semibold text-[#111214] dark:text-[#F1F5F9] mt-0.5">
                     {subscriptionPlan.name}
@@ -328,13 +277,46 @@ export function CheckoutModal({
                 </div>
                 <div className="text-left sm:text-right tabular-nums shrink-0">
                   <div className="text-sm font-bold text-[#111214] dark:text-[#F1F5F9]">
-                    {formatUzs(subscriptionPlan.priceUzs)}
+                    {formatUsd(subscriptionPlan.priceUsd)} / мес
                   </div>
                   <div className="text-xs text-[#5A5E66] dark:text-[#94A3B8]">
-                    {formatUsd(subscriptionPlan.priceUsd)} / мес
+                    {formatUzs(subscriptionPlan.priceUzs)}
                   </div>
                 </div>
               </div>
+            ) : (
+              items.length > 0 && (
+                <div className="p-4 rounded-lg bg-[#F7F7F5] dark:bg-[#0B1120] border border-black/[0.08] dark:border-white/10 space-y-2 text-xs">
+                  <div className="font-semibold text-[#111214] dark:text-[#F1F5F9]">
+                    Состав заказа ({items.reduce((s, i) => s + i.quantity, 0)} шт.)
+                  </div>
+                  <div className="space-y-1.5">
+                    {items.map((item) => {
+                      const p = CATALOG.find((c) => c.id === item.productId);
+                      if (!p) return null;
+                      return (
+                        <div
+                          key={`${item.productId}-${item.variant}`}
+                          className="flex items-center justify-between gap-2 text-[#3F434A] dark:text-[#CBD5E1]"
+                        >
+                          <span className="truncate">
+                            {p.name} ({item.variant}) × {item.quantity}
+                          </span>
+                          <span className="font-medium tabular-nums shrink-0">
+                            {formatUsd(p.priceUsd * item.quantity)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                    {totals.shippingUsd > 0 && (
+                      <div className="flex items-center justify-between gap-2 text-[#5A5E66] dark:text-[#94A3B8] pt-1 border-t border-black/[0.06] dark:border-white/10">
+                        <span>Курьерская доставка по Ташкенту</span>
+                        <span className="tabular-nums shrink-0">{formatUsd(totals.shippingUsd)}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
             )}
 
             <div>
@@ -350,9 +332,7 @@ export function CheckoutModal({
                     type="text"
                     required
                     value={customer.fullName}
-                    onChange={(e) =>
-                      setCustomer({ ...customer, fullName: e.target.value })
-                    }
+                    onChange={(e) => setCustomer({ ...customer, fullName: e.target.value })}
                     placeholder="Тимур Алимов"
                     className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] placeholder:text-[#5A5E66]/70 dark:placeholder:text-[#94A3B8] border border-black/15 dark:border-white/15 rounded-md focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#60A5FA]"
                   />
@@ -365,9 +345,7 @@ export function CheckoutModal({
                     type="tel"
                     required
                     value={customer.phone}
-                    onChange={(e) =>
-                      setCustomer({ ...customer, phone: e.target.value })
-                    }
+                    onChange={(e) => setCustomer({ ...customer, phone: e.target.value })}
                     placeholder="+998 90 123 45 67"
                     className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] placeholder:text-[#5A5E66]/70 dark:placeholder:text-[#94A3B8] border border-black/15 dark:border-white/15 rounded-md focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#60A5FA] tabular-nums"
                   />
@@ -380,9 +358,7 @@ export function CheckoutModal({
                     type="email"
                     required
                     value={customer.email}
-                    onChange={(e) =>
-                      setCustomer({ ...customer, email: e.target.value })
-                    }
+                    onChange={(e) => setCustomer({ ...customer, email: e.target.value })}
                     placeholder="client@example.com"
                     className="w-full px-3.5 py-2.5 text-sm bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] placeholder:text-[#5A5E66]/70 dark:placeholder:text-[#94A3B8] border border-black/15 dark:border-white/15 rounded-md focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#60A5FA]"
                   />
@@ -397,9 +373,7 @@ export function CheckoutModal({
                     type="text"
                     required={totals.hasPhysicalItems}
                     value={customer.address}
-                    onChange={(e) =>
-                      setCustomer({ ...customer, address: e.target.value })
-                    }
+                    onChange={(e) => setCustomer({ ...customer, address: e.target.value })}
                     placeholder={
                       totals.hasPhysicalItems
                         ? 'Ташкент, ул. Амира Темура, 15'
@@ -413,39 +387,27 @@ export function CheckoutModal({
 
             <div>
               <h3 className="text-sm font-semibold text-[#111214] dark:text-[#F1F5F9] mb-3">
-                2. Выберите платёжного провайдера
+                2. Оплата через Stripe
               </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {PROVIDERS.map((p) => {
-                  const active = provider === p.id;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => setProvider(p.id)}
-                      className={`text-left p-4 rounded-lg border transition-colors duration-150 cursor-pointer ${
-                        active
-                          ? 'border-[#1D4ED8] dark:border-[#3B82F6] bg-[#EFF6FF] dark:bg-[#1E3A8A]/35'
-                          : 'border-black/12 dark:border-white/15 bg-white dark:bg-[#1A2540] hover:border-black/30 dark:hover:border-white/30'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-bold text-[#111214] dark:text-[#F1F5F9]">
-                          {p.name}
-                        </span>
-                        <span className="text-xs font-mono font-medium text-[#5A5E66] dark:text-[#94A3B8]">
-                          {p.currency}
-                        </span>
-                      </div>
-                      <div className="text-xs text-[#3F434A] dark:text-[#CBD5E1] mt-1">
-                        {p.subtitle}
-                      </div>
-                      <div className="text-[11px] font-mono text-[#5A5E66] dark:text-[#94A3B8] mt-2">
-                        {p.protocol}
-                      </div>
-                    </button>
-                  );
-                })}
+              <div className="p-4 rounded-lg border border-[#1D4ED8] dark:border-[#3B82F6] bg-[#EFF6FF]/60 dark:bg-[#1E3A8A]/25 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="inline-flex items-center gap-2">
+                    <CreditCard className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                    <span className="text-sm font-bold text-[#111214] dark:text-[#F1F5F9]">
+                      Stripe Checkout · Visa / Mastercard / Apple Pay
+                    </span>
+                  </div>
+                </div>
+                <p className="text-xs text-[#3F434A] dark:text-[#CBD5E1] leading-relaxed">
+                  После нажатия кнопки откроется официальная защищённая страница Stripe.
+                  Данные карты вводятся только на стороне Stripe и не сохраняются на сайте магазина.
+                </p>
+                {stripeStatus && !stripeStatus.configured && (
+                  <p className="text-xs font-medium text-amber-800 dark:text-amber-300 leading-relaxed pt-1">
+                    Оплата временно недоступна: ключ <code className="font-mono">STRIPE_SECRET_KEY</code>{' '}
+                    не добавлен в Settings → Secrets.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -459,27 +421,24 @@ export function CheckoutModal({
             <div className="pt-4 border-t border-black/[0.08] dark:border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="text-xs text-[#5A5E66] dark:text-[#94A3B8]">
                 <div className="font-semibold text-[#111214] dark:text-[#F1F5F9] tabular-nums">
-                  К списанию:{' '}
-                  {provider === 'stripe'
-                    ? formatUsd(totals.totalUsd)
-                    : formatUzs(totals.totalUzs)}
+                  К оплате в Stripe: {formatUsd(totals.totalUsd)} ({formatUzs(totals.totalUzs)})
                 </div>
-                <div>Сохранение заказа только после подтверждения webhook</div>
+                <div>Безопасная оплата на странице Stripe</div>
               </div>
               <button
                 type="submit"
-                disabled={loading}
-                className="px-6 py-3 rounded-md text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+                disabled={loading || !stripeReady}
+                className="px-6 py-3 rounded-md text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:opacity-55 disabled:cursor-not-allowed transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
               >
                 {loading ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Создание сессии...</span>
+                    <span>Переход в Stripe...</span>
                   </>
                 ) : (
                   <>
                     <Lock className="w-4 h-4" />
-                    <span>Перейти к оплате</span>
+                    <span>Оплатить в Stripe · {formatUsd(totals.totalUsd)}</span>
                   </>
                 )}
               </button>
@@ -487,252 +446,44 @@ export function CheckoutModal({
           </form>
         )}
 
-        {/* STEP 2: Interactive Gateway Verification */}
-        {step === 'gateway' && session && (
+        {/* STEP 2: Direct Official Stripe Checkout Link (fallback if browser blocks iframe top redirect) */}
+        {step === 'redirect' && checkoutUrl && (
           <div className="p-6 space-y-6">
-            <button
-              type="button"
-              onClick={() => setStep('details')}
-              disabled={loading}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#5A5E66] dark:text-[#94A3B8] hover:text-[#111214] dark:hover:text-[#F1F5F9] cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Изменить способ оплаты</span>
-            </button>
-
-            {/* Server Session Metadata */}
-            <div className="p-4 rounded-lg bg-[#F7F7F5] dark:bg-[#0B1120] border border-black/[0.08] dark:border-white/10 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-[#111214] dark:text-[#F1F5F9]">
-                  Временная платёжная сессия (не сохранена как заказ)
-                </span>
-                <span className="font-mono text-[#5A5E66] dark:text-[#94A3B8]">
-                  {session.mode === 'live' ? 'Live API' : 'Sandbox Webhook'}
-                </span>
+            <div className="p-5 rounded-lg bg-[#EFF6FF]/60 dark:bg-[#1E3A8A]/25 border border-[#1D4ED8]/30 dark:border-[#3B82F6]/40 space-y-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#111214] dark:text-[#F1F5F9]">
+                <Lock className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
+                <span>Защищённая страница оплаты Stripe готова</span>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1 font-mono text-[11px] text-[#3F434A] dark:text-[#CBD5E1] tabular-nums">
-                <div>session_id: {session.sessionId}</div>
-                <div>
-                  amount:{' '}
-                  {session.provider === 'stripe'
-                    ? `${session.amountUsdCents} cents ($${session.amountUsd})`
-                    : `${session.amountUzs.toLocaleString('ru-RU')} UZS (${session.amountTiyin.toLocaleString('ru-RU')} тийин)`}
-                </div>
-                {session.gatewayData.stripePaymentIntentId && (
-                  <div className="sm:col-span-2 truncate">
-                    payment_intent: {session.gatewayData.stripePaymentIntentId}
-                  </div>
-                )}
-                {session.gatewayData.paymeMerchantId && (
-                  <div className="sm:col-span-2 truncate">
-                    payme_merchant: {session.gatewayData.paymeMerchantId} · JSON-RPC 2.0
-                  </div>
-                )}
-                {session.gatewayData.clickServiceId && (
-                  <div className="sm:col-span-2 truncate">
-                    click_service_id: {session.gatewayData.clickServiceId} · merchant_id:{' '}
-                    {session.gatewayData.clickMerchantId}
-                  </div>
-                )}
-                {session.gatewayData.multicardInvoiceId && (
-                  <div className="sm:col-span-2 truncate">
-                    multicard_invoice: {session.gatewayData.multicardInvoiceId} · store:{' '}
-                    {session.gatewayData.multicardStoreId}
-                  </div>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 mt-1 border-t border-black/[0.08] dark:border-white/10">
-                <span
-                  className={`inline-flex items-center gap-1.5 font-semibold tabular-nums ${
-                    isSessionExpired
-                      ? 'text-red-700 dark:text-red-300'
-                      : isSessionExpiringSoon
-                        ? 'text-amber-700 dark:text-amber-300'
-                        : 'text-[#111214] dark:text-[#F1F5F9]'
-                  }`}
-                >
-                  <Clock className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>
-                    {isSessionExpired
-                      ? 'Резерв сессии истёк'
-                      : hasSessionExpiry
-                        ? `Резерв сессии: ещё ${formatSessionCountdown(sessionRemainingMs)}`
-                        : 'Резерв сессии: 15 минут'}
-                  </span>
-                </span>
-                <span
-                  role="status"
-                  aria-live="polite"
-                  className="text-[11px] text-[#5A5E66] dark:text-[#94A3B8]"
-                >
-                  {isSessionExpired
-                    ? 'Создайте новую сессию, чтобы продолжить'
-                    : isSessionExpiringSoon
-                      ? 'Подтвердите оплату, иначе сессия будет удалена'
-                      : 'Суммы пересчитаны на сервере'}
-                </span>
-              </div>
+              <p className="text-xs text-[#3F434A] dark:text-[#CBD5E1] leading-relaxed">
+                Нажмите кнопку ниже, чтобы открыть официальную форму оплаты Stripe. После завершения
+                оплаты вы автоматически вернётесь в магазин TEMPO SPORT.
+              </p>
             </div>
 
-            {/* Provider-specific Payment Form */}
-            {session.provider === 'stripe' ? (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-[#111214] dark:text-[#F1F5F9]">
-                    <CreditCard className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
-                    <span>Данные карты Visa / Mastercard (Stripe)</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setCardNumber('4242 4242 4242 4242')}
-                      className="text-xs text-[#1D4ED8] dark:text-[#60A5FA] hover:underline cursor-pointer"
-                    >
-                      Тест: Успех
-                    </button>
-                    <span className="text-xs text-[#5A5E66] dark:text-[#94A3B8]">·</span>
-                    <button
-                      type="button"
-                      onClick={() => setCardNumber('4000 0000 0000 0002')}
-                      className="text-xs text-[#5A5E66] dark:text-[#94A3B8] hover:text-[#111214] dark:hover:text-[#F1F5F9] hover:underline cursor-pointer"
-                    >
-                      Тест: Отказ
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="sm:col-span-3">
-                    <label className="block text-xs text-[#5A5E66] dark:text-[#94A3B8] mb-1">
-                      Номер карты
-                    </label>
-                    <input
-                      type="text"
-                      value={cardNumber}
-                      onChange={(e) => setCardNumber(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm font-mono bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 rounded-md focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#60A5FA]"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs text-[#5A5E66] dark:text-[#94A3B8] mb-1">
-                      Срок действия
-                    </label>
-                    <input
-                      type="text"
-                      value={cardExpiry}
-                      onChange={(e) => setCardExpiry(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm font-mono bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 rounded-md focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#60A5FA]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#5A5E66] dark:text-[#94A3B8] mb-1">CVC</label>
-                    <input
-                      type="text"
-                      value={cardCvc}
-                      onChange={(e) => setCardCvc(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm font-mono bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 rounded-md focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#60A5FA]"
-                    />
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="flex items-center gap-2 text-sm font-semibold text-[#111214] dark:text-[#F1F5F9]">
-                  <ShieldCheck className="w-4 h-4 text-[#1D4ED8] dark:text-[#60A5FA]" />
-                  <span>
-                    Подтверждение карты Uzcard / Humo ({PROVIDERS.find((p) => p.id === session.provider)?.name})
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-xs text-[#5A5E66] dark:text-[#94A3B8] mb-1">
-                      Номер карты Uzcard / Humo
-                    </label>
-                    <input
-                      type="text"
-                      value={localCard}
-                      onChange={(e) => setLocalCard(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm font-mono bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 rounded-md focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#60A5FA]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#5A5E66] dark:text-[#94A3B8] mb-1">
-                      SMS-код 3DS
-                    </label>
-                    <input
-                      type="text"
-                      value={smsCode}
-                      onChange={(e) => setSmsCode(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm font-mono bg-white dark:bg-[#1A2540] text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 rounded-md focus:outline-none focus:border-[#1D4ED8] dark:focus:border-[#60A5FA]"
-                    />
-                  </div>
-                </div>
-                <p className="text-xs text-[#5A5E66] dark:text-[#94A3B8] leading-relaxed">
-                  {session.provider === 'payme' &&
-                    'При подтверждении сервер последовательно выполнит методы Payme Merchant API: CheckPerformTransaction → CreateTransaction → PerformTransaction и сохранит заказ только на финальном шаге.'}
-                  {session.provider === 'click' &&
-                    'При подтверждении сервер проверит MD5 sign_string для Click Prepare (action=0) и Click Complete (action=1), сохраняя заказ только при error=0.'}
-                  {session.provider === 'multicard' &&
-                    'При подтверждении Multicard отправит подписанный HMAC-SHA256 callback по счёту, после чего сервер сохранит заказ.'}
-                </p>
-              </div>
-            )}
-
-            {/* Action Buttons: Success vs Decline vs Cancel */}
-            <div className="pt-4 border-t border-black/[0.08] dark:border-white/10 space-y-3">
-              {isSessionExpired && (
-                <div className="p-3.5 rounded-md bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-950 dark:text-amber-100 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-700 dark:text-amber-300" />
-                  <span>
-                    Время резервации истекло: платёж по этой сессии не будет принят, заказ не
-                    создан. Вернитесь к оформлению, чтобы получить новую сессию.
-                  </span>
-                </div>
-              )}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-2">
               <button
                 type="button"
-                disabled={loading || isSessionExpired}
-                onClick={() => handleExecutePayment('success')}
-                className="w-full py-3.5 px-6 rounded-md text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] disabled:opacity-60 transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                onClick={() => setStep('details')}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-[#5A5E66] dark:text-[#94A3B8] hover:text-[#111214] dark:hover:text-[#F1F5F9] border border-black/15 dark:border-white/15 rounded-md cursor-pointer"
               >
-                {loading ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Проверка подписи webhook на сервере...</span>
-                  </>
-                ) : (
-                  <span>
-                    Оплатить{' '}
-                    {session.provider === 'stripe'
-                      ? formatUsd(session.amountUsd)
-                      : formatUzs(session.amountUzs)}
-                  </span>
-                )}
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>Изменить данные</span>
               </button>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={() => handleExecutePayment('declined')}
-                  className="py-2.5 px-4 rounded-md text-xs font-semibold text-[#111214] dark:text-[#F1F5F9] border border-black/15 dark:border-white/15 hover:border-red-500 dark:hover:border-red-400/70 hover:text-red-700 dark:hover:text-red-300 transition-colors cursor-pointer"
-                >
-                  Смоделировать отказ банка
-                </button>
-                <button
-                  type="button"
-                  disabled={loading}
-                  onClick={() => handleExecutePayment('cancelled')}
-                  className="py-2.5 px-4 rounded-md text-xs font-semibold text-[#5A5E66] dark:text-[#94A3B8] border border-black/15 dark:border-white/15 hover:border-[#111214] dark:hover:border-white/35 hover:text-[#111214] dark:hover:text-[#F1F5F9] transition-colors cursor-pointer"
-                >
-                  Отменить оплату
-                </button>
-              </div>
+              <a
+                href={checkoutUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-6 py-3 rounded-md text-sm font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] transition-colors inline-flex items-center justify-center gap-2 whitespace-nowrap"
+              >
+                <span>Открыть страницу оплаты Stripe</span>
+                <ExternalLink className="w-4 h-4" />
+              </a>
             </div>
           </div>
         )}
 
-        {/* STEP 3A: Payment Confirmed & Order Persisted */}
+        {/* STEP 3A: Clean Customer Confirmation (No technical logs) */}
         {step === 'success' && confirmedOrder && (
           <div className="p-6 space-y-6">
             <div className="p-4 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/60 flex items-start gap-3">
@@ -740,64 +491,60 @@ export function CheckoutModal({
               <div className="text-sm text-emerald-950 dark:text-emerald-100">
                 <div className="font-semibold">
                   {confirmedOrder.subscriptionUpgrade
-                    ? `Переход ${TIER_SHORT[confirmedOrder.subscriptionUpgrade.fromTier || 'free']} → ${TIER_SHORT[confirmedOrder.subscriptionUpgrade.toTier]} выполнен (заказ ${confirmedOrder.orderNumber})`
-                    : `Заказ ${confirmedOrder.orderNumber} подтверждён и сохранён`}
+                    ? `Переход ${TIER_SHORT[confirmedOrder.subscriptionUpgrade.fromTier || 'free']} → ${TIER_SHORT[confirmedOrder.subscriptionUpgrade.toTier]} выполнен`
+                    : `Заказ ${confirmedOrder.orderNumber} подтверждён`}
                 </div>
                 <p className="text-xs text-emerald-900 dark:text-emerald-200/90 mt-1">
-                  Способ проверки: {confirmedOrder.verificationMethod}.{' '}
                   {confirmedOrder.subscriptionUpgrade
-                    ? `Новый цифровой пропуск «${confirmedOrder.subscriptionUpgrade.planName}» активирован и отправлен на ${confirmedOrder.customer.email}.`
-                    : `Чек направлен на ${confirmedOrder.customer.email}.`}
+                    ? `Ваш пропуск «${confirmedOrder.subscriptionUpgrade.planName}» активирован. Чек отправлен на ${confirmedOrder.customer.email}.`
+                    : `Спасибо за покупку! Чек и детали доставки отправлены на ${confirmedOrder.customer.email}.`}
                 </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 text-xs border-y border-black/[0.08] dark:border-white/10 py-4 tabular-nums">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs border-y border-black/[0.08] dark:border-white/10 py-4 tabular-nums">
               <div>
-                <div className="text-[#5A5E66] dark:text-[#94A3B8]">Провайдер</div>
+                <div className="text-[#5A5E66] dark:text-[#94A3B8]">Номер заказа</div>
                 <div className="font-semibold text-[#111214] dark:text-[#F1F5F9] mt-1">
-                  {confirmedOrder.providerLabel}
+                  {confirmedOrder.orderNumber}
                 </div>
               </div>
               <div>
-                <div className="text-[#5A5E66] dark:text-[#94A3B8]">ID транзакции</div>
-                <div className="font-mono font-medium text-[#111214] dark:text-[#F1F5F9] mt-1 truncate">
-                  {confirmedOrder.providerTransactionId}
+                <div className="text-[#5A5E66] dark:text-[#94A3B8]">Способ оплаты</div>
+                <div className="font-semibold text-[#111214] dark:text-[#F1F5F9] mt-1">
+                  Stripe
                 </div>
               </div>
               <div>
                 <div className="text-[#5A5E66] dark:text-[#94A3B8]">Оплачено</div>
                 <div className="font-bold text-[#111214] dark:text-[#F1F5F9] mt-1">
-                  {confirmedOrder.currencyCharged === 'USD'
-                    ? formatUsd(confirmedOrder.amountUsd)
-                    : formatUzs(confirmedOrder.amountUzs)}
+                  {formatUsd(confirmedOrder.amountUsd)} ({formatUzs(confirmedOrder.amountUzs)})
                 </div>
               </div>
             </div>
 
-            <div>
-              <div className="text-xs font-semibold text-[#111214] dark:text-[#F1F5F9] mb-2.5">
-                Серверная трассировка верификации
-              </div>
-              <ol className="space-y-2 text-xs">
-                {confirmedOrder.protocolTrace.map((trace, i) => (
-                  <li
-                    key={`${trace.step}-${i}`}
-                    className="p-3 rounded-md bg-[#F7F7F5] dark:bg-[#0B1120] border border-black/[0.06] dark:border-white/10"
-                  >
-                    <div className="flex items-center justify-between gap-2 font-medium text-[#111214] dark:text-[#F1F5F9]">
+            {confirmedOrder.items.length > 0 && (
+              <div className="space-y-2 text-xs">
+                <div className="font-semibold text-[#111214] dark:text-[#F1F5F9]">
+                  {confirmedOrder.subscriptionUpgrade ? 'Оформленный тариф' : 'Товары в заказе'}
+                </div>
+                <ul className="space-y-1.5">
+                  {confirmedOrder.items.map((item, idx) => (
+                    <li
+                      key={`${item.productId}-${item.variant}-${idx}`}
+                      className="flex items-center justify-between gap-3 py-2 px-3 rounded-md bg-[#F7F7F5] dark:bg-[#0B1120] text-[#3F434A] dark:text-[#CBD5E1]"
+                    >
                       <span>
-                        {i + 1}. {trace.step}
+                        {item.name} ({item.variant}) × {item.quantity}
                       </span>
-                      <span className="font-mono text-[11px] text-[#5A5E66] dark:text-[#94A3B8]">
-                        {trace.endpoint}
+                      <span className="font-medium tabular-nums">
+                        {formatUsd(item.unitPriceUsd * item.quantity)}
                       </span>
-                    </div>
-                    <p className="text-[#5A5E66] dark:text-[#94A3B8] mt-1">{trace.detail}</p>
-                  </li>
-                ))}
-              </ol>
-            </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
             <div className="flex justify-end">
               <button
@@ -807,52 +554,25 @@ export function CheckoutModal({
               >
                 {confirmedOrder.subscriptionUpgrade
                   ? 'Готово · Посмотреть обновлённый тариф'
-                  : 'Готово · Перейти к заказам'}
+                  : 'Готово · Вернуться на витрину'}
               </button>
             </div>
           </div>
         )}
 
-        {/* STEP 3B: Payment Declined / Cancelled -> NO ORDER SAVED */}
-        {step === 'failed' && (
+        {/* STEP 3B: Customer Cancelled on Stripe Page */}
+        {step === 'cancelled' && (
           <div className="p-6 space-y-6">
-            <div className="p-4 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800/60 flex items-start gap-3">
-              <AlertCircle className="w-5 h-5 text-red-700 dark:text-red-400 shrink-0 mt-0.5" />
-              <div className="text-sm text-red-950 dark:text-red-100">
-                <div className="font-semibold">
-                  {isSubscription
-                    ? `Оплата отклонена — тариф остался ${TIER_SHORT[currentTier]}`
-                    : 'Оплата отклонена — заказ НЕ сохранён в базе'}
-                </div>
-                <p className="text-xs text-red-900 dark:text-red-200/90 mt-1">{failureReason}</p>
+            <div className="p-4 rounded-lg bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800/60 flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-amber-700 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-sm text-amber-950 dark:text-amber-100">
+                <div className="font-semibold">Оплата отменена на странице Stripe</div>
+                <p className="text-xs text-amber-900 dark:text-amber-200/90 mt-1">
+                  Средства не списаны, заказ не создан. Вы можете вернуться к оформлению и оплатить
+                  покупку в любое время.
+                </p>
               </div>
             </div>
-
-            {failureTrace.length > 0 && (
-              <div>
-                <div className="text-xs font-semibold text-[#111214] dark:text-[#F1F5F9] mb-2.5">
-                  Серверный журнал отклонения
-                </div>
-                <ol className="space-y-2 text-xs">
-                  {failureTrace.map((trace, i) => (
-                    <li
-                      key={`${trace.step}-${i}`}
-                      className="p-3 rounded-md bg-[#F7F7F5] dark:bg-[#0B1120] border border-black/[0.06] dark:border-white/10"
-                    >
-                      <div className="flex items-center justify-between gap-2 font-medium text-[#111214] dark:text-[#F1F5F9]">
-                        <span>
-                          {i + 1}. {trace.step}
-                        </span>
-                        <span className="font-mono text-[11px] text-[#5A5E66] dark:text-[#94A3B8]">
-                          {trace.endpoint}
-                        </span>
-                      </div>
-                      <p className="text-[#5A5E66] dark:text-[#94A3B8] mt-1">{trace.detail}</p>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            )}
 
             <div className="flex flex-wrap justify-end gap-3">
               <button
@@ -867,7 +587,39 @@ export function CheckoutModal({
                 onClick={() => setStep('details')}
                 className="px-5 py-2.5 rounded-md text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] cursor-pointer"
               >
-                Выбрать другой способ оплаты
+                Попробовать снова
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 3C: Clean Error Notice (No technical logs) */}
+        {step === 'error' && (
+          <div className="p-6 space-y-6">
+            <div className="p-4 rounded-lg bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800/60 flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-red-700 dark:text-red-400 shrink-0 mt-0.5" />
+              <div className="text-sm text-red-950 dark:text-red-100">
+                <div className="font-semibold">Не удалось подтвердить оплату</div>
+                <p className="text-xs text-red-900 dark:text-red-200/90 mt-1">
+                  {errorMessage || 'Оплата не была завершена на стороне Stripe.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap justify-end gap-3">
+              <button
+                type="button"
+                onClick={resetAndClose}
+                className="px-5 py-2.5 rounded-md text-xs font-semibold text-[#5A5E66] dark:text-[#94A3B8] border border-black/15 dark:border-white/15 hover:text-[#111214] dark:hover:text-[#F1F5F9] dark:hover:border-white/35 cursor-pointer"
+              >
+                Закрыть
+              </button>
+              <button
+                type="button"
+                onClick={() => setStep('details')}
+                className="px-5 py-2.5 rounded-md text-xs font-semibold text-white bg-[#1D4ED8] hover:bg-[#1E40AF] dark:bg-[#3B82F6] dark:hover:bg-[#2563EB] cursor-pointer"
+              >
+                Вернуться к оформлению
               </button>
             </div>
           </div>
